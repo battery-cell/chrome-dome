@@ -2,16 +2,22 @@
 
 export function bresenhamLine(x0, y0, x1, y1) {
   const points = [];
-  let dx = Math.abs(x1 - x0);
-  let dy = Math.abs(y1 - y0);
-  let sx = x0 < x1 ? 1 : -1;
-  let sy = y0 < y1 ? 1 : -1;
+  if (!Number.isFinite(x0) || !Number.isFinite(y0) || !Number.isFinite(x1) || !Number.isFinite(y1)) {
+    return points;
+  }
+  let x = Math.round(x0);
+  let y = Math.round(y0);
+  const tx = Math.round(x1);
+  const ty = Math.round(y1);
+  let dx = Math.abs(tx - x);
+  let dy = Math.abs(ty - y);
+  let sx = x < tx ? 1 : -1;
+  let sy = y < ty ? 1 : -1;
   let err = dx - dy;
-  let x = x0;
-  let y = y0;
-  while (true) {
+  const maxSteps = Math.min(512, dx + dy + 4);
+  for (let steps = 0; steps < maxSteps; steps++) {
     points.push({ x, y });
-    if (x === x1 && y === y1) break;
+    if (x === tx && y === ty) break;
     const e2 = 2 * err;
     if (e2 > -dy) {
       err -= dy;
@@ -43,6 +49,12 @@ const MULT = [
 
 export function computeFOV(originX, originY, radius, width, height, isOpaque) {
   const visible = new Uint8Array(width * height);
+  if (!Number.isFinite(originX) || !Number.isFinite(originY) || !Number.isFinite(radius) || radius <= 0) {
+    return visible;
+  }
+  originX = Math.round(originX);
+  originY = Math.round(originY);
+  radius = Math.min(64, Math.max(1, Math.round(radius)));
   if (originX >= 0 && originX < width && originY >= 0 && originY < height) {
     visible[originY * width + originX] = 1;
   }

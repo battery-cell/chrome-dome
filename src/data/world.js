@@ -6,19 +6,19 @@ export const WORLD_HEIGHT = 5;
 export const BIOMES = {
   hub: {
     id: 'hub',
-    name: 'Rust Market (Safe Hub)',
-    short: 'HUB',
+    name: 'Rust Market District',
+    short: 'MKT',
     tier: 1,
-    recLevel: 'Safe',
+    recLevel: 'Civic',
     safe: true,
     color: '#34d399',
     bgColor: '#0a1210',
     wallColor: '#36584b',
     floorColor: '#111816',
     accent: '#22d3ee',
-    desc: 'Underground free-runner bazaar. Home to Doc Vex (Ripperdoc), Kestrel Arms, and Fixer Nyx.',
-    enemies: [],
-    maxDepth: 1,
+    desc: 'Bustling free-runner street boulevard with Doc Vex, Kestrel Arms, Neon Noodle Bar, and an elevator down to the Undercity Night-Market.',
+    enemies: ['scav_punk', 'junk_drone', 'acid_slime_bot', 'net_witch'],
+    maxDepth: 3,
   },
   slums: {
     id: 'slums',
@@ -31,10 +31,10 @@ export const BIOMES = {
     wallColor: '#4e3b63',
     floorColor: '#12101a',
     accent: '#f472b6',
-    desc: 'Rain-slicked hab-blocks ruled by Chrome Scavs and Neo-Syndicate ronin.',
-    enemies: ['scav_punk', 'scav_gunner', 'junk_drone', 'street_ronin'],
+    desc: 'Rain-slicked street blocks with underground vendors, leading into gang-infested megablock towers.',
+    enemies: ['scav_punk', 'scav_gunner', 'scav_breacher', 'junk_drone', 'street_ronin', 'gang_enforcer'],
     boss: 'slum_boss',
-    maxDepth: 3,
+    maxDepth: 4,
   },
   sewers: {
     id: 'sewers',
@@ -47,42 +47,44 @@ export const BIOMES = {
     wallColor: '#3c5c43',
     floorColor: '#0f1612',
     accent: '#34d399',
-    desc: 'Flooded server vaults leaking corrosive coolant, haunted by Rogue AIs and Net-Witches.',
+    desc: 'Upper conduit street markets above flooded server vaults haunted by Rogue AIs and Net-Witches.',
     enemies: ['cyber_hound', 'acid_slime_bot', 'net_witch', 'auto_turret', 'junk_drone'],
     boss: 'slum_boss',
-    maxDepth: 3,
+    maxDepth: 4,
   },
   foundry: {
     id: 'foundry',
-    name: 'OmniCorp Foundry',
-    short: 'FND',
+    name: 'OmniCorp Foundry HQ',
+    short: 'HQ-3',
     tier: 3,
-    recLevel: 'Lvl 4–6',
+    recLevel: 'HQ Lvl 5–7',
+    corpHQ: true,
     color: '#fbbf24',
     bgColor: '#120e0a',
     wallColor: '#694a32',
     floorColor: '#15120f',
     accent: '#fb923c',
-    desc: 'Heavy megacorp cyber-weapons factory patrolled by Riot Enforcers, Pyro-Mechs, and Turrets.',
-    enemies: ['corp_enforcer', 'plasma_welder', 'syndicate_assassin', 'auto_turret'],
+    desc: 'HEAVILY ARMORED CORPORATE HQ (AV 9–12). Requires high-PV modded weapons, AP Sabot cores, or Acid/EMP gear.',
+    enemies: ['corp_enforcer', 'corp_grenadier', 'plasma_welder', 'syndicate_assassin', 'auto_turret'],
     boss: 'foundry_boss',
     maxDepth: 4,
   },
   spire: {
     id: 'spire',
-    name: 'THE SPIRE (Megatower)',
-    short: 'SPR',
+    name: 'THE SPIRE (Corp HQ Citadel)',
+    short: 'HQ-5',
     tier: 4,
-    recLevel: 'Lvl 6+',
+    recLevel: 'HQ Lvl 8+',
+    corpHQ: true,
     color: '#22d3ee',
     bgColor: '#090e1a',
     wallColor: '#3b578c',
     floorColor: '#0e1422',
     accent: '#fbbf24',
-    desc: 'OmniCorp citadel piercing the smog. Ascend to the Penthouse to confront the APEX ARCHON.',
-    enemies: ['spire_sniper', 'black_ice_daemon', 'chrome_samurai', 'corp_enforcer'],
+    desc: 'ULTRA-ARMORED OMNICORP CITADEL (AV 10–14). Demands a maxed late-game loadout to survive and face the APEX ARCHON.',
+    enemies: ['spire_sniper', 'corp_grenadier', 'black_ice_daemon', 'chrome_samurai', 'corp_enforcer'],
     boss: 'apex_archon',
-    maxDepth: 3,
+    maxDepth: 4,
   },
 };
 
@@ -102,6 +104,34 @@ const DISTRICT_NAMES = [
   ['Rain Docks', 'Grey-Goo Basin', 'Sub-Server Vault', 'Munitions Wing', 'Reactor Core West', 'High-Voltage Grid', 'Spire Orbital Lift'],
   ['Toxic Outflow', 'Dead-Drop Tunnels', 'Foundry Scrapyard', 'Turbine Hall', 'Spire Garrison', 'Black-ICE Nexus', 'Spire Crown'],
 ];
+
+export function getLayerName(biomeId, depth) {
+  if (biomeId === 'hub') {
+    if (depth === 1) return 'FL-01 // Street Boulevard';
+    if (depth === 2) return 'L2 // Undercity Night-Market';
+    return `L${depth} // Deep Undercity`;
+  }
+  if (depth === 1) return 'FL-01 // Street Level';
+  if (biomeId === 'spire') {
+    if (depth === 2) return 'FL-02 // Spire Security Deck';
+    if (depth === 3) return 'FL-03 // Executive Atrium';
+    return `FL-0${depth} // Apex Rooftop`;
+  }
+  if (biomeId === 'foundry') {
+    if (depth === 2) return 'FL-02 // Assembly Floor';
+    if (depth === 3) return 'FL-03 // Security Wing';
+    return `FL-0${depth} // Overseer Penthouse`;
+  }
+  if (biomeId === 'sewers') {
+    if (depth === 2) return 'FL-02 // Conduit Vaults';
+    if (depth === 3) return 'FL-03 // Flooded Server Core';
+    return `FL-0${depth} // Abyssal Data-Crypt`;
+  }
+  // Neon Slums Megablock Towers
+  if (depth === 2) return 'FL-02 // Tower Breach Lobby';
+  if (depth === 3) return 'FL-03 // Hab-Block Gang Deck';
+  return `FL-0${depth} // Gang Penthouse`;
+}
 
 export function createWorldMap() {
   const grid = [];
@@ -134,14 +164,13 @@ export function generateContracts(rng, playerLevel = 1) {
       id: `c_kill_scavs_${rng.int(100, 999)}`,
       title: 'Sweep the Neon Slums',
       giver: 'Fixer Nyx',
-      desc: 'Eliminate 6 hostiles in Neon Slums sectors to keep Rust Market supply lines open.',
+      desc: 'Eliminate 8 hostiles in Neon Slums towers to keep Rust Market supply lines open.',
       type: 'kill_biome',
       targetBiome: 'slums',
-      required: 6,
+      required: 8,
       progress: 0,
-      rewardEddies: 180,
-      rewardXp: 140,
-      rewardBits: 6,
+      rewardEddies: 145,
+      rewardXp: 110,
       rewardRep: { syndicate: 80, free_runners: 50 },
       completed: false,
       claimed: false,
@@ -150,14 +179,28 @@ export function generateContracts(rng, playerLevel = 1) {
       id: `c_hack_terms_${rng.int(100, 999)}`,
       title: 'Data-Vault Extraction',
       giver: 'Fixer Nyx',
-      desc: 'Hack 3 Corporate/Data Terminals across any combat sectors to siphon encrypted schematics.',
+      desc: 'Hack 4 Corporate/Data Terminals across any hostile tower floors to siphon encrypted schematics.',
       type: 'hack_terminal',
-      required: 3,
+      required: 4,
+      progress: 0,
+      rewardEddies: 185,
+      rewardXp: 140,
+      rewardLicense: true,
+      completed: false,
+      claimed: false,
+    },
+    {
+      id: `c_catacomb_sweep_${rng.int(100, 999)}`,
+      title: 'Purge Acid Data-Catacombs',
+      giver: 'Fixer Nyx',
+      desc: 'Eliminate 8 rogue bots or net-witches in Acid Data-Catacombs towers.',
+      type: 'kill_biome',
+      targetBiome: 'sewers',
+      required: 8,
       progress: 0,
       rewardEddies: 240,
-      rewardXp: 180,
-      rewardBits: 10,
-      rewardLicense: true,
+      rewardXp: 190,
+      rewardMod: true,
       completed: false,
       claimed: false,
     },
@@ -165,49 +208,97 @@ export function generateContracts(rng, playerLevel = 1) {
       id: `c_slum_boss_${rng.int(100, 999)}`,
       title: 'Bounty: Krom-Jaw the Ripper King',
       giver: 'Fixer Nyx',
-      desc: 'Hunt down KROM-JAW in Chrome Bazaar Ruins (East of Rust Market, Depth 2) and claim his chrome.',
+      desc: 'Hunt down KROM-JAW in Chrome Bazaar Ruins (East of Rust Market, Floor 2) and claim his chrome.',
       type: 'kill_enemy',
       targetEnemyId: 'slum_boss',
       required: 1,
       progress: 0,
-      rewardEddies: 350,
-      rewardXp: 280,
-      rewardBits: 12,
+      rewardEddies: 290,
+      rewardXp: 240,
       rewardCybernetic: true,
       completed: false,
       claimed: false,
     },
     {
       id: `c_foundry_boss_${rng.int(100, 999)}`,
-      title: 'Sabotage: Titan-09 Warden',
+      title: 'HQ Raid: Titan-09 Warden',
       giver: 'Fixer Nyx',
-      desc: 'Destroy TITAN-09 in OmniCorp Logistics (Foundry Depth 2) to weaken the Spire defenses.',
+      desc: 'Breach OmniCorp Logistics HQ (4,2 — Floor 2) and destroy the heavily armored TITAN-09.',
       type: 'kill_enemy',
       targetEnemyId: 'foundry_boss',
       required: 1,
       progress: 0,
-      rewardEddies: 550,
-      rewardXp: 450,
-      rewardBits: 16,
+      rewardEddies: 460,
+      rewardXp: 360,
       rewardLicense: true,
+      rewardMod: true,
       completed: false,
       claimed: false,
     },
     {
       id: `c_apex_${rng.int(100, 999)}`,
-      title: 'FINAL RUN: Break the Apex Archon',
+      title: 'FINAL RAID: Break the Apex Archon',
       giver: 'Fixer Nyx',
-      desc: 'Infiltrate APEX PENTHOUSE (Far East Spire, Depth 2) and terminate the APEX ARCHON.',
+      desc: 'Infiltrate APEX PENTHOUSE HQ (Far East Spire, Floor 2) with a late-game loadout and terminate the APEX ARCHON.',
       type: 'kill_enemy',
       targetEnemyId: 'apex_archon',
       required: 1,
       progress: 0,
-      rewardEddies: 1500,
-      rewardXp: 1000,
-      rewardBits: 30,
+      rewardEddies: 1200,
+      rewardXp: 800,
       completed: false,
       claimed: false,
     },
   ];
   return pool;
+}
+
+export function generateRepeatableContract(rng, playerLevel = 1) {
+  const templates = [
+    {
+      title: 'Slums Tower Clear-Out',
+      desc: 'Eliminate 7 hostiles in any Neon Slums tower floor.',
+      type: 'kill_biome',
+      targetBiome: 'slums',
+      required: 7,
+      rewardEddies: 130 + Math.min(60, playerLevel * 10),
+      rewardXp: 95 + playerLevel * 15,
+    },
+    {
+      title: 'Catacomb Signal Sweep',
+      desc: 'Eliminate 7 hostiles in Acid Data-Catacombs towers.',
+      type: 'kill_biome',
+      targetBiome: 'sewers',
+      required: 7,
+      rewardEddies: 195 + Math.min(80, playerLevel * 12),
+      rewardXp: 145 + playerLevel * 18,
+    },
+    {
+      title: 'Corporate Dataterm Heist',
+      desc: 'Breach 3 encrypted Data Terminals in hostile towers.',
+      type: 'hack_terminal',
+      required: 3,
+      rewardEddies: 165 + Math.min(75, playerLevel * 12),
+      rewardXp: 120 + playerLevel * 15,
+    },
+    {
+      title: 'OmniCorp Foundry Strike',
+      desc: 'Eliminate 6 heavily armored hostiles inside OmniCorp Foundry HQ towers.',
+      type: 'kill_biome',
+      targetBiome: 'foundry',
+      required: 6,
+      rewardEddies: 320 + Math.min(120, playerLevel * 15),
+      rewardXp: 240 + playerLevel * 22,
+      rewardMod: true,
+    },
+  ];
+  const tpl = rng.pick(templates);
+  return {
+    ...tpl,
+    id: `c_rep_${rng.int(1000, 9999)}`,
+    giver: 'Fixer Nyx',
+    progress: 0,
+    completed: false,
+    claimed: false,
+  };
 }

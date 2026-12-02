@@ -11,17 +11,31 @@ import {
   ARMOR_TEMPLATES,
   WEAPON_MODS,
   createConsumable,
+  createValuable,
+  createWeaponModItem,
   generateEquipment,
   generateLootDrop,
-  getSalvageYield,
   applyModToItem,
+  getItemGridDims,
 } from '../data/items.js';
 import { ALLY_DRONES } from '../data/enemies.js';
 import { FACTIONS, areFactionsHostile } from '../data/factions.js';
 import { ARCHETYPES, PERKS, SKILLS } from '../data/classes.js';
-import { BIOMES, WORLD_WIDTH, WORLD_HEIGHT, createWorldMap, generateContracts } from '../data/world.js';
+import { BIOMES, WORLD_WIDTH, WORLD_HEIGHT, createWorldMap, generateContracts, generateRepeatableContract } from '../data/world.js';
+import { NPC_DEFINITIONS, getNpcById, getNpcScheduleEntry, formatCityTime } from '../data/npcs.js';
 import { TILES, getTileInfo } from '../world/tiles.js';
-import { generateSector, sectorKey, instantiateEnemy } from '../world/mapgen.js';
+import {
+  generateSector,
+  sectorKey,
+  instantiateEnemy,
+  GATE_MID_X,
+  GATE_MID_Y,
+  SECTOR_WIDTH,
+  SECTOR_HEIGHT,
+} from '../world/mapgen.js';
+
+export const INV_GRID_COLS = 10;
+export const INV_GRID_ROWS = 7;
 
 export class Game {
   constructor(options = {}) {
@@ -30,11 +44,17 @@ export class Game {
     this.mode = options.mode || 'roleplay'; // 'classic' (permadeath) or 'roleplay' (hub respawn)
     this.turn = 0;
     this.worldTime = 0;
+    this.cityMinutes = options.startMinutes ?? 9 * 60; // Day 1, 09:00 Morning
+    this.activeNpcId = null;
+    this.activeVendorId = null;
     this.gameOver = false;
     this.victory = false;
     this.log = [];
     this.events = []; // Consumed by renderer/audio
-    this.afterimages = []; // For Sandevistan trail visuals
+    this.afterimages = []; // For Sandevistan & Dash trail visuals
+    this.rtBullets = []; // Live real-time physical projectiles
+    this.rtTickAccum = 0; // 1.0s tactical RPG heartbeat accumulator
+    this.rtTime = 0;
     this.settings = {
       autoPickup: options.autoPickup || 'consumables', // 'off' | 'consumables' | 'all'
     };
@@ -48,17 +68,18 @@ export class Game {
 
     this.player = this.createPlayer(options.archetypeId || 'samurai', options.perkId || 'chrome_junkie', options.name || 'V-RUNNER');
     this.contracts = generateContracts(this.rng, 1);
-    this.shopStock = this.generateShopStock(1);
+    this.vendorStocks = this.generateAllVendorStocks(1);
+    this.shopStock = this.vendorStocks.kestrel_arms || this.generateShopStock(1);
     this.ripperStock = this.generateRipperStock();
 
-    // Start in Rust Market Safe Hub (wx=1, wy=1, depth=1)
+    // Start on Rust Market Street Boulevard (wx=1, wy=1, Layer 1)
     this.currentWx = 1;
     this.currentWy = 1;
     this.currentDepth = 1;
     this.enterSector(1, 1, 1);
 
-    this.addLog('=== CHROME // SPRAWL INITIALIZED ===', 'system');
-    this.addLog(`Welcome to RUST MARKET, ${this.player.name}. Visit Doc Vex, Kestrel Arms, or step onto the Mag-Transit Pad [M] to raid the Sprawl.`, 'info');
+    this.addLog('=== CHROME // SPRAWL MEGACITY ONLINE ===', 'system');
+    this.addLog(`Welcome to RUST MARKET BOULEVARD, ${this.player.name}. Walk through any N/S/E/W Street Gate to explore adjacent city blocks, ride lifts between layers, or bump/press [E] to talk to NPCs.`, 'info');
   }
 
   createPlayer(archetypeId, perkId, name) {
@@ -83,16 +104,29 @@ export class Game {
       perkName: perk.name,
       x: 0,
       y: 0,
+      fx: 0.5,
+      fy: 0.5,
+      aimAngle: 0,
+      isMoving: false,
+      walkCycle: 0,
+      facingX: 1,
+      rtFireCd: 0,
+      rtMeleeCd: 0,
+      rtDashCd: 0,
+      rtDashTimer: 0,
+      rtDashDx: 0,
+      rtDashDy: 0,
+      rtInvuln: 0,
+      rtBurstQueue: [],
       level: 1,
       xp: 0,
-      nextXp: 120,
+      nextXp: 340,
       statPoints: 0,
       skillPoints: 1,
       stats,
       skills: [...arch.startSkills],
-      eddies: 250 + (perk.effect.eddies || 0),
-      ammo: 36 + (perk.effect.ammo || 0),
-      bits: 8 + (perk.effect.bits || 0),
+      eddies: 75 + (perk.effect.eddies || 0),
+      ammo: 32 + (perk.effect.ammo || 0),
       licenseCap: arch.startLicense + (perk.effect.license || 0),
       baseQuickness: 100 + (perk.effect.quickness || 0),
       baseMaxHeat: 110 + (perk.effect.maxHeat || 0),
@@ -173,6 +207,12 @@ export class Game {
     }
     for (const cid of arch.startConsumables) {
       this.addItemToInventory(p, createConsumable(cid));
+    }
+
+    // Starting Weapon Mod item if perk grants one
+    if (perk.effect.startMod) {
+      const mItem = createWeaponModItem(perk.effect.startMod);
+      if (mItem) this.addItemToInventory(p, mItem);
     }
 
     // Give 1 bonus starter cybernetic implant in backpack so the player can immediately experiment at Doc Vex!
@@ -363,7 +403,11 @@ export class Game {
     return out;
   }
 
-  // === SECTOR & WORLD NAVIGATION ===
+  // === CITY CLOCK, SECTORS & SEAMLESS MEGACITY NAVIGATION ===
+
+  getCityTime() {
+    return formatCityTime(this.cityMinutes || 0);
+  }
 
   get currentSector() {
     return this.sectors[sectorKey(this.currentWx, this.currentWy, this.currentDepth)];
@@ -374,23 +418,54 @@ export class Game {
     wy = clamp(wy, 0, WORLD_HEIGHT - 1);
     const district = this.worldMap[wy][wx];
     district.visited = true;
+    const { hour } = this.getCityTime();
 
     const key = sectorKey(wx, wy, depth);
     if (!this.sectors[key]) {
-      this.sectors[key] = generateSector({ wx, wy, depth, district, seed: this.seed });
+      this.sectors[key] = generateSector({ wx, wy, depth, district, seed: this.seed, currentHour: hour });
     }
     const sec = this.sectors[key];
+    if (!sec.npcs) sec.npcs = [];
     this.currentWx = wx;
     this.currentWy = wy;
     this.currentDepth = depth;
 
-    const pos = spawnAt === 'stairsDown' && sec.stairsDown ? sec.stairsDown : sec.spawn;
+    let pos = sec.spawn;
+    if (spawnAt === 'stairsDown' && sec.stairsDown) pos = sec.stairsDown;
+    else if (spawnAt === 'gateN') pos = { x: GATE_MID_X, y: 1 };
+    else if (spawnAt === 'gateS') pos = { x: GATE_MID_X, y: sec.height - 2 };
+    else if (spawnAt === 'gateW') pos = { x: 1, y: GATE_MID_Y };
+    else if (spawnAt === 'gateE') pos = { x: sec.width - 2, y: GATE_MID_Y };
+
+    // Ensure landing tile is walkable
+    if (!getTileInfo(sec.tiles[pos.y * sec.width + pos.x]).walkable) {
+      sec.tiles[pos.y * sec.width + pos.x] = TILES.FLOOR;
+    }
+
     this.player.x = pos.x;
     this.player.y = pos.y;
+    this.player.fx = pos.x + 0.5;
+    this.player.fy = pos.y + 0.5;
+    this.player.rtDashTimer = 0;
+    this.player.rtBurstQueue = [];
+    this.rtBullets = [];
     this.player.secondHeartUsedInSector = false;
     this.player.chronoAnchor = null;
     this.player.armorShredded = 0;
     this.afterimages = [];
+
+    // Ensure every enemy & NPC in this sector has synced float coords
+    for (const en of sec.enemies || []) {
+      if (!Number.isFinite(en.fx)) en.fx = en.x + 0.5;
+      if (!Number.isFinite(en.fy)) en.fy = en.y + 0.5;
+    }
+    for (const npc of sec.npcs || []) {
+      if (!Number.isFinite(npc.fx)) npc.fx = npc.x + 0.5;
+      if (!Number.isFinite(npc.fy)) npc.fy = npc.y + 0.5;
+    }
+
+    // Snap NPCs in this sector to their current scheduled station/location!
+    this.syncSectorNpcsToSchedule(sec, true);
 
     if (sec.safe) {
       this.player.hp = this.player.maxHp;
@@ -398,10 +473,9 @@ export class Game {
       this.player.ram = this.player.maxRam;
       this.player.heat = 0;
       this.player.statuses = {};
-      this.shopStock = this.generateShopStock(this.player.level);
-      this.addLog(`Entered ${sec.name}. Vitals restored and cyberware cooled.`, 'heal');
+      this.addLog(`Entered ${sec.name}. Vitals stabilized and cyberware cooled.`, 'heal');
     } else {
-      this.addLog(`Deployed to ${sec.name} [Threat Tier ${sec.tier}].`, 'system');
+      this.addLog(`Entered ${sec.name} [Threat Tier ${sec.tier}].`, 'system');
     }
 
     this.updateFOV();
@@ -411,13 +485,198 @@ export class Game {
 
   travelWorld(wx, wy) {
     if (wx < 0 || wx >= WORLD_WIDTH || wy < 0 || wy >= WORLD_HEIGHT) return false;
-    // Allow world travel from Hub, Depth 1, or Transit Pads (or if no hostiles visible)
     if (!this.currentSector.safe && this.hasVisibleHostiles()) {
-      this.addLog('Cannot engage Mag-Transit while hostiles have line of sight!', 'warn');
+      this.addLog('Cannot fast-travel while hostiles have line of sight!', 'warn');
       return false;
     }
+    // Walking across city districts takes ~15 minutes per district block
+    const dist = Math.abs(wx - this.currentWx) + Math.abs(wy - this.currentWy);
+    if (dist > 0) this.cityMinutes += dist * 15;
     this.enterSector(wx, wy, 1, 'entry');
     return true;
+  }
+
+  walkAcrossStreetGate(nx, ny) {
+    const sec = this.currentSector;
+    if (this.currentDepth !== 1) return false;
+    if (ny === 0 && this.currentWy > 0) {
+      this.cityMinutes += 6;
+      this.enterSector(this.currentWx, this.currentWy - 1, 1, 'gateS');
+      return true;
+    }
+    if (ny === sec.height - 1 && this.currentWy < WORLD_HEIGHT - 1) {
+      this.cityMinutes += 6;
+      this.enterSector(this.currentWx, this.currentWy + 1, 1, 'gateN');
+      return true;
+    }
+    if (nx === 0 && this.currentWx > 0) {
+      this.cityMinutes += 6;
+      this.enterSector(this.currentWx - 1, this.currentWy, 1, 'gateE');
+      return true;
+    }
+    if (nx === sec.width - 1 && this.currentWx < WORLD_WIDTH - 1) {
+      this.cityMinutes += 6;
+      this.enterSector(this.currentWx + 1, this.currentWy, 1, 'gateW');
+      return true;
+    }
+    return false;
+  }
+
+  waitHours(hours = 2) {
+    if (this.gameOver) return false;
+    if (!this.currentSector.safe && this.hasVisibleHostiles()) {
+      this.addLog('Cannot pass time while hostiles are nearby!', 'warn');
+      return false;
+    }
+    const mins = Math.max(15, Math.round(hours * 60));
+    this.cityMinutes += mins;
+    this.turn += Math.max(1, Math.round(hours * 4));
+    const p = this.player;
+    p.heat = 0;
+    p.ram = p.maxRam;
+    p.shield = p.maxShield;
+    for (const k of Object.keys(p.cooldowns)) {
+      p.cooldowns[k] = 0;
+    }
+    this.syncSectorNpcsToSchedule(this.currentSector, true);
+    const t = this.getCityTime();
+    this.addLog(`Passed ${hours}h — City Clock is now ${t.clockStr} (${t.phase.label}, Day ${t.day}).`, 'system');
+    this.emit({ type: 'sound', name: 'scan' });
+    this.updateFOV();
+    return true;
+  }
+
+  // === LIVING NPC SCHEDULES, PATHING & CONVERSATION ===
+
+  getNpcAt(x, y, sec = this.currentSector) {
+    if (!sec?.npcs) return null;
+    return sec.npcs.find((n) => n.x === x && n.y === y) || null;
+  }
+
+  getAdjacentNpc() {
+    const p = this.player;
+    const sec = this.currentSector;
+    if (!sec?.npcs) return null;
+    return sec.npcs.find((n) => Math.abs(n.x - p.x) <= 1 && Math.abs(n.y - p.y) <= 1) || null;
+  }
+
+  syncSectorNpcsToSchedule(sec, snap = false) {
+    if (!sec?.npcs || sec.npcs.length === 0) return;
+    const { hour } = this.getCityTime();
+    for (const npc of sec.npcs) {
+      if (npc.localVendor) {
+        npc.openForBusiness = true;
+        if (!Number.isFinite(npc.fx)) npc.fx = npc.x + 0.5;
+        if (!Number.isFinite(npc.fy)) npc.fy = npc.y + 0.5;
+        continue;
+      }
+      const def = getNpcById(npc.npcId);
+      if (!def) continue;
+      const sched = getNpcScheduleEntry(def, hour);
+      npc.targetX = sched.x;
+      npc.targetY = sched.y;
+      npc.activity = sched.activity;
+      npc.openForBusiness = !!sched.open;
+      if (snap) {
+        if (this.player.x !== sched.x || this.player.y !== sched.y) {
+          npc.x = sched.x;
+          npc.y = sched.y;
+          npc.fx = sched.x + 0.5;
+          npc.fy = sched.y + 0.5;
+        }
+      }
+    }
+  }
+
+  advanceSectorNpcs(sec) {
+    if (!sec?.npcs || sec.npcs.length === 0) return;
+    this.syncSectorNpcsToSchedule(sec, false);
+    for (const npc of sec.npcs) {
+      if (npc.x === npc.targetX && npc.y === npc.targetY) continue;
+      // Step 1 tile along A* path toward their scheduled station/noodle bar/bunk!
+      const path = findPath(
+        npc.x,
+        npc.y,
+        npc.targetX,
+        npc.targetY,
+        sec.width,
+        sec.height,
+        (x, y) => {
+          const t = sec.tiles[y * sec.width + x];
+          const info = getTileInfo(t);
+          if (!info.walkable || t === TILES.STREET_GATE) return Infinity;
+          if (this.player.x === x && this.player.y === y) return 12;
+          if (sec.npcs.some((other) => other !== npc && other.x === x && other.y === y)) return 8;
+          return info.cost || 1;
+        },
+        140
+      );
+      if (path && path.length > 0) {
+        const next = path[0];
+        if (
+          this.isWalkable(next.x, next.y, sec) &&
+          !sec.npcs.some((other) => other !== npc && other.x === next.x && other.y === next.y)
+        ) {
+          const ox = npc.x;
+          const oy = npc.y;
+          npc.x = next.x;
+          npc.y = next.y;
+          this.emit({ type: 'slide', actorId: npc.uid, fromX: ox, fromY: oy, toX: next.x, toY: next.y, duration: 0.12 });
+        }
+      }
+    }
+  }
+
+  talkToNpc(npcOrId) {
+    const isObj = npcOrId && typeof npcOrId === 'object';
+    const npcId = typeof npcOrId === 'string' ? npcOrId : npcOrId?.npcId;
+    if (!npcId) return false;
+    const def = getNpcById(npcId);
+    if (!def) return false;
+    this.activeNpcId = npcId;
+    this.activeNpcLocal = isObj && npcOrId.localVendor
+      ? { name: npcOrId.name, title: npcOrId.title, activity: npcOrId.activity, openHoursText: npcOrId.openHoursText, color: npcOrId.color }
+      : null;
+    if (def.role === 'ripperdoc' || def.role === 'gunrunner') {
+      this.activeVendorId = npcId;
+    }
+    this.emit({ type: 'sound', name: 'scan' });
+    this.emit({ type: 'openModal', modal: 'dialogue' });
+    return true;
+  }
+
+  buyNoodleMeal() {
+    const p = this.player;
+    const cost = 25;
+    if (p.eddies < cost) {
+      this.addLog(`Not enough Eddies for Synth-Ramen (Need ${cost}€$, have ${p.eddies}€$).`, 'warn');
+      return false;
+    }
+    p.eddies -= cost;
+    p.hp = p.maxHp;
+    p.shield = p.maxShield;
+    p.ram = p.maxRam;
+    p.heat = 0;
+    p.statuses.bleed = 0;
+    p.statuses.burn = 0;
+    p.statuses.overheat = 0;
+    this.cityMinutes += 20;
+    this.syncSectorNpcsToSchedule(this.currentSector, false);
+    this.addLog(`Ate Chef Riku's Cryo-Chili Synth-Ramen (-${cost}€$): Full HP, Shield, RAM & 0 Heat!`, 'heal');
+    this.emit({ type: 'sound', name: 'heal' });
+    return true;
+  }
+
+  isNearOpenRipperdoc() {
+    const sec = this.currentSector;
+    if (!sec?.npcs) return false;
+    const { hour } = this.getCityTime();
+    return sec.npcs.some((npc) => {
+      const def = getNpcById(npc.npcId);
+      if (!def || def.role !== 'ripperdoc') return false;
+      const sched = getNpcScheduleEntry(def, hour);
+      return sched.open && distChebyshev(this.player.x, this.player.y, npc.x, npc.y) <= 10;
+    });
   }
 
   useStairs(direction) {
@@ -456,12 +715,15 @@ export class Game {
     if (!ignoreActors) {
       if (this.player.x === x && this.player.y === y) return false;
       if (sec.enemies.some((e) => e.hp > 0 && e.x === x && e.y === y)) return false;
+      if (sec.npcs?.some((n) => n.x === x && n.y === y)) return false;
     }
     return true;
   }
 
   getActorAt(x, y, sec = this.currentSector) {
     if (this.player.x === x && this.player.y === y) return this.player;
+    const npc = sec.npcs?.find((n) => n.x === x && n.y === y);
+    if (npc) return npc;
     return sec.enemies.find((e) => e.hp > 0 && e.x === x && e.y === y) || null;
   }
 
@@ -497,8 +759,10 @@ export class Game {
   spendPlayerEnergy(cost) {
     this.player.energy -= cost;
     this.turn++;
+    this.cityMinutes += 2; // 2 city minutes per turn so schedules visibly cycle!
     this.onPlayerTurnEnd();
     this.advanceWorld();
+    this.advanceSectorNpcs(this.currentSector);
     this.updateFOV();
   }
 
@@ -642,6 +906,9 @@ export class Game {
 
     const target = this.getActorAt(nx, ny, sec);
     if (target && target !== p) {
+      if (target.isNpc) {
+        return this.talkToNpc(target);
+      }
       if (target.isAlly || !this.isHostileToPlayer(target)) {
         // Swap positions with friendly/allied drone!
         target.x = p.x;
@@ -658,7 +925,12 @@ export class Game {
     const tile = sec.tiles[ny * sec.width + nx];
     const info = getTileInfo(tile);
 
-    // Bump-interact with hub stations, terminals, chests, doors, explosive barrels!
+    // Seamless edge-walking across N/S/E/W Street Gates into adjacent city blocks!
+    if (tile === TILES.STREET_GATE) {
+      if (this.walkAcrossStreetGate(nx, ny)) return true;
+    }
+
+    // Bump-interact with doors, street stations, terminals, chests, explosive barrels!
     if (tile === TILES.DOOR_CLOSED) {
       sec.tiles[ny * sec.width + nx] = TILES.DOOR_OPEN;
       this.addLog('Bulkhead door slides open.', 'info');
@@ -666,9 +938,17 @@ export class Game {
       this.spendPlayerEnergy(400);
       return true;
     }
-    if (info.interact && ['ripperdoc', 'shop', 'contracts', 'tinker'].includes(info.interact)) {
-      this.emit({ type: 'openModal', modal: info.interact });
-      return true;
+    if (info.interact && ['ripperdoc', 'shop', 'contracts', 'noodle'].includes(info.interact)) {
+      const roleMap = { ripperdoc: 'ripperdoc', shop: 'gunrunner', contracts: 'fixer', noodle: 'bartender' };
+      const matchNpc = sec.npcs?.find((n) => n.role === roleMap[info.interact] && distChebyshev(nx, ny, n.x, n.y) <= 6)
+        || sec.npcs?.find((n) => n.role === roleMap[info.interact]);
+      if (matchNpc) {
+        return this.talkToNpc(matchNpc);
+      }
+      if (info.interact !== 'noodle') {
+        this.emit({ type: 'openModal', modal: info.interact });
+        return true;
+      }
     }
     if (tile === TILES.TERMINAL) {
       return this.hackTerminal(nx, ny);
@@ -698,6 +978,8 @@ export class Game {
     const prevY = p.y;
     p.x = nx;
     p.y = ny;
+    p.fx = nx + 0.5;
+    p.fy = ny + 0.5;
     this.emit({ type: 'slide', actorId: 'player', fromX: prevX, fromY: prevY, toX: nx, toY: ny, duration: 0.09 });
 
     // Configurable Auto-Pickup + ground items notice
@@ -752,7 +1034,8 @@ export class Game {
       return false;
     }
     const p = this.player;
-    const targetHp = Math.max(p.hp, Math.round(p.maxHp * 0.75));
+    const healCap = this.currentSector.safe ? 0.75 : 0.5;
+    const targetHp = Math.max(p.hp, Math.round(p.maxHp * healCap));
     const healed = targetHp - p.hp;
     p.hp = targetHp;
     p.shield = p.maxShield;
@@ -767,7 +1050,14 @@ export class Game {
       }
     }
     this.turn += 6;
-    this.addLog(`RESTED (6 turns): Patched +${healed} HP, recharged Shield/RAM, cooled Heat & ticked cooldowns.`, 'heal');
+    this.cityMinutes += 30;
+    this.syncSectorNpcsToSchedule(this.currentSector, false);
+    this.addLog(
+      this.currentSector.safe
+        ? `RESTED (30 min): Patched +${healed} HP, recharged Shield/RAM, cooled Heat & ticked cooldowns.`
+        : `FIELD PATCH (30 min): Stabilized to ${Math.round(healCap * 100)}% HP (+${healed}), cooled Heat. Use MaxDoc or Ramen for full HP!`,
+      'heal'
+    );
     this.emit({ type: 'sound', name: 'heal' });
     this.emit({ type: 'floatText', x: p.x, y: p.y, text: healed > 0 ? `+${healed} HP` : 'COOLED', color: '#34d399' });
     return true;
@@ -785,6 +1075,12 @@ export class Game {
       return true;
     }
 
+    // First check adjacent NPC to talk to!
+    const adjNpc = this.getAdjacentNpc();
+    if (adjNpc) {
+      return this.talkToNpc(adjNpc);
+    }
+
     // Check adjacent interactive tiles (or range 6 for terminals with Cyberdeck!)
     const termRange = this.hasCyber('cyberdeck') ? 6 : 1;
     for (let dy = -termRange; dy <= termRange; dy++) {
@@ -799,9 +1095,15 @@ export class Game {
         }
         if (Math.abs(dx) <= 1 && Math.abs(dy) <= 1) {
           if (t === TILES.CHEST) return this.openChest(tx, ty);
-          if (info.interact && ['ripperdoc', 'shop', 'contracts', 'tinker'].includes(info.interact)) {
-            this.emit({ type: 'openModal', modal: info.interact });
-            return true;
+          if (info.interact && ['ripperdoc', 'shop', 'contracts', 'noodle'].includes(info.interact)) {
+            const roleMap = { ripperdoc: 'ripperdoc', shop: 'gunrunner', contracts: 'fixer', noodle: 'bartender' };
+            const matchNpc = sec.npcs?.find((n) => n.role === roleMap[info.interact] && distChebyshev(tx, ty, n.x, n.y) <= 6)
+              || sec.npcs?.find((n) => n.role === roleMap[info.interact]);
+            if (matchNpc) return this.talkToNpc(matchNpc);
+            if (info.interact !== 'noodle') {
+              this.emit({ type: 'openModal', modal: info.interact });
+              return true;
+            }
           }
         }
       }
@@ -819,16 +1121,31 @@ export class Game {
       this.addLog('Nothing to pick up here.', 'info');
       return false;
     }
-    sec.items = sec.items.filter((it) => !(it.x === p.x && it.y === p.y));
+    let pickedAny = false;
+    let blockedCount = 0;
     for (const entry of here) {
       if (entry.item.subtype === 'ammo') {
         p.ammo += entry.item.amount || 15;
         this.addLog(`Loaded +${entry.item.amount || 15} Energy Cells.`, 'loot');
+        const idx = sec.items.indexOf(entry);
+        if (idx !== -1) sec.items.splice(idx, 1);
+        pickedAny = true;
       } else {
-        this.addItemToInventory(p, entry.item);
-        this.addLog(`Picked up ${entry.item.name}.`, 'loot');
+        const ok = this.addItemToInventory(p, entry.item, null, true);
+        if (ok) {
+          this.addLog(`Packed ${entry.item.name} into storage grid.`, 'loot');
+          const idx = sec.items.indexOf(entry);
+          if (idx !== -1) sec.items.splice(idx, 1);
+          pickedAny = true;
+        } else {
+          blockedCount++;
+        }
       }
     }
+    if (blockedCount > 0) {
+      this.addLog(`STORAGE CASE FULL! Rotate, drop, or salvage items in [I] to fit ${blockedCount} item(s).`, 'warn');
+    }
+    if (!pickedAny) return false;
     this.emit({ type: 'sound', name: 'loot' });
     this.spendPlayerEnergy(400);
     return true;
@@ -903,6 +1220,15 @@ export class Game {
 
   // === COMBAT: MELEE, RANGED & ENVIRONMENTAL ===
 
+  hasPistolEquipped(p = this.player) {
+    const r = p?.equipment?.ranged;
+    if (!r) return false;
+    if (r.isPistol) return true;
+    const id = String(r.id || '').toLowerCase();
+    const nm = String(r.name || '').toLowerCase();
+    return id.includes('pistol') || nm.includes('pistol') || nm.includes('sidearm');
+  }
+
   getPrimaryMeleeWeapon() {
     const p = this.player;
     if (p.equipment.mainHand) return p.equipment.mainHand;
@@ -911,7 +1237,34 @@ export class Game {
       const lvlBonus = Math.floor((p.level - 1) / 3);
       return { ...base, id: 'mantis_blades', color: CYBERNETICS.mantis_blades.color, pv: base.pv + lvlBonus, pvCap: base.pvCap + lvlBonus };
     }
-    return { name: 'Cyber-Fist', damage: '1d4', pv: 3, pvCap: 7, damageType: 'kinetic', accuracy: 0 };
+    if (this.hasPistolEquipped(p)) {
+      const lvlBonus = Math.floor((p.level - 1) / 2);
+      return {
+        name: 'Gun-Fu Breach Kick',
+        damage: '1d6+2',
+        pv: 5 + lvlBonus,
+        pvCap: 11 + lvlBonus,
+        damageType: 'kinetic',
+        knockback: 3,
+        isBreachKick: true,
+        color: '#fbbf24',
+        accuracy: 2,
+      };
+    }
+    if (p.equipment.ranged) {
+      return {
+        name: 'Tactical Stock Bash',
+        damage: '1d6+1',
+        pv: 4,
+        pvCap: 9,
+        damageType: 'kinetic',
+        knockback: 2,
+        isBreachKick: true,
+        color: '#cbd5e1',
+        accuracy: 1,
+      };
+    }
+    return { name: 'Cyber-Fist', damage: '1d4', pv: 3, pvCap: 7, damageType: 'kinetic', knockback: 1, accuracy: 0 };
   }
 
   getOffhandWeapons() {
@@ -964,8 +1317,20 @@ export class Game {
         bonusCritChance: bonusCrit,
         guaranteedCrit: isAmbush || !!options.guaranteedCrit,
       });
+      const hasPistol = this.hasPistolEquipped(p);
+      const isPistolSlinger =
+        hasPistol &&
+        (weapon.isBreachKick ||
+          p.archetypeId === 'gunslinger' ||
+          this.hasSkill('deadeye') ||
+          this.hasSkill('gun_fu'));
+      const kbSteps = Math.max(
+        weapon.knockback || 0,
+        strikeIndex === 0 && isPistolSlinger ? 3 : strikeIndex === 0 && hasPistol && !this.hasSkill('blade_mastery') ? 2 : 0
+      );
+
       const style =
-        weapon.knockback || weapon.destroyWalls
+        kbSteps >= 2 || weapon.knockback || weapon.destroyWalls
           ? 'heavy'
           : weapon.damageType === 'electric'
           ? 'electric'
@@ -973,6 +1338,8 @@ export class Game {
           ? 'cross'
           : 'slash';
       const col = res.crit
+        ? '#fbbf24'
+        : kbSteps >= 3
         ? '#fbbf24'
         : weapon.damageType === 'thermal'
         ? '#fb923c'
@@ -995,9 +1362,18 @@ export class Game {
         style,
         delay: strikeIndex * 0.075,
       });
+      if (strikeIndex === 0) {
+        this.emit({ type: 'sound', name: style === 'heavy' ? 'melee_heavy' : 'slash' });
+      }
       this.applyCombatResult(p, target, weapon, res, labelPrefix);
-      if (res.hit && weapon.knockback && target.hp > 0) {
-        this.knockbackActor(target, Math.sign(target.x - p.x), Math.sign(target.y - p.y), weapon.knockback);
+      if (res.hit && kbSteps > 0 && target.hp > 0) {
+        const pushDist = res.glanced ? Math.max(1, kbSteps - 1) : kbSteps;
+        if (kbSteps >= 3 && strikeIndex === 0) {
+          this.addLog(`GUN-FU BREACH KICK launches ${target.name} ${pushDist} tiles back!`, 'crit');
+          this.emit({ type: 'floatText', x: target.x, y: target.y, text: 'LAUNCHED!', color: '#fbbf24' });
+          this.emit({ type: 'shake', amount: 2.4 });
+        }
+        this.knockbackActor(target, Math.sign(target.x - p.x), Math.sign(target.y - p.y), pushDist, 0, true);
       }
       if (isAmbush && res.hit && target.hp > 0) {
         target.statuses.bleed = Math.max(target.statuses.bleed || 0, 5);
@@ -1033,6 +1409,29 @@ export class Game {
     return true;
   }
 
+  getRangedSoundName(weapon, actor = null) {
+    if (actor?.ai === 'hacker') return 'hack';
+    const id = String(weapon?.id || '').toLowerCase();
+    const nm = String(weapon?.name || '').toLowerCase();
+    const mode = weapon?.fireMode || '';
+    const dt = weapon?.damageType || '';
+
+    if (mode === 'cone' || id.includes('shotgun') || nm.includes('shotgun') || nm.includes('flechette')) return 'shotgun';
+    if (mode === 'pierce' || id.includes('railgun') || nm.includes('railgun') || nm.includes('gauss')) {
+      return dt === 'neural' || id.includes('lance') || nm.includes('lance') ? 'neural_lance' : 'railgun';
+    }
+    if (mode === 'burst' || id.includes('smg') || nm.includes('smg')) return 'smg';
+    if (mode === 'smart' || id.includes('smart_pistol')) return 'smart_pistol';
+    if (actor?.ai === 'turret' || nm.includes('autocannon') || nm.includes('minigun') || nm.includes('cannon')) return 'autocannon';
+    if (dt === 'electric' || id.includes('emp') || nm.includes('emp') || nm.includes('pulse')) return 'emp_gun';
+    if (dt === 'thermal' || id.includes('plasma') || nm.includes('plasma') || nm.includes('torch')) {
+      return nm.includes('laser') ? 'laser' : 'plasma';
+    }
+    if (dt === 'neural' || nm.includes('lance')) return 'neural_lance';
+    if (nm.includes('laser')) return 'laser';
+    return 'pistol';
+  }
+
   fireRangedAt(tx, ty, options = {}) {
     if (this.gameOver) return false;
     const p = this.player;
@@ -1060,6 +1459,14 @@ export class Game {
       return false;
     }
 
+    if (w.fireMode !== 'cone' && w.fireMode !== 'pierce') {
+      const checkTarget = this.getActorAt(tx, ty, sec);
+      if (checkTarget && checkTarget.isNpc) {
+        this.addLog(`Hold fire! ${checkTarget.name} is a friendly city resident.`, 'warn');
+        return false;
+      }
+    }
+
     p.ammo -= cost;
     const isAmbush = p.statuses.cloak > 0;
     if (isAmbush) p.statuses.cloak = 0;
@@ -1069,9 +1476,17 @@ export class Game {
     let bonusCrit = (this.hasSkill('deadeye') ? 15 : 0) + (this.hasCyber('smart_optics') ? 20 : 0);
     const ignoreDV = smartCurve ? 0.5 : 0;
 
-    this.emit({ type: 'sound', name: w.fireMode === 'cone' ? 'shotgun' : w.fireMode === 'pierce' ? 'railgun' : 'laser' });
+    const shotSound = this.getRangedSoundName(w);
+    this.emit({ type: 'sound', name: shotSound });
+    if (shotSound === 'shotgun' || shotSound === 'railgun') {
+      this.emit({ type: 'shake', amount: shotSound === 'railgun' ? 3.2 : 2.1 });
+    }
+    // Loud gunfire echoes through the megablock and alerts nearby gangoon squads!
+    const noiseRadius = shotSound === 'smart_pistol' ? 6 : shotSound === 'shotgun' || shotSound === 'railgun' ? 12 : 9;
+    this.alertNearbyEnemies(p.x, p.y, noiseRadius);
 
-    const fireSingleAtActor = (target, prefix = '') => {
+    const fireSingleAtActor = (target, prefix = '', impactDelay = 0.055) => {
+      const shotDist = distEuclid(p.x, p.y, target.x, target.y);
       const res = resolveAttack({
         rng: this.rng,
         attacker: p,
@@ -1084,7 +1499,16 @@ export class Game {
         ignoreDVFraction: ignoreDV,
         guaranteedCrit: isAmbush,
       });
-      this.applyCombatResult(p, target, w, res, prefix);
+      this.applyCombatResult(p, target, w, res, prefix, impactDelay);
+      // Heavy weapon knockback (Shotgun blasts, Gauss Railgun, Plasma Rifle!)
+      const baseKb = w.knockback || (w.fireMode === 'cone' ? 2 : w.fireMode === 'pierce' ? 2 : 0);
+      if (res.hit && baseKb > 0 && target.hp > 0) {
+        const pointBlankBonus = w.fireMode === 'cone' && shotDist <= 2.6 ? 1 : 0;
+        const pushDist = res.glanced ? (pointBlankBonus > 0 ? 1 : 0) : baseKb + pointBlankBonus;
+        if (pushDist > 0) {
+          this.knockbackActor(target, Math.sign(target.x - p.x), Math.sign(target.y - p.y), pushDist);
+        }
+      }
     };
 
     if (w.fireMode === 'cone') {
@@ -1115,7 +1539,11 @@ export class Game {
       if (hitActors.size === 0) {
         this.attackTile(tx, ty, w, true);
       } else {
-        for (const a of hitActors) fireSingleAtActor(a, '[Flechette] ');
+        // Resolve closest-first so point-blank shotgun blasts bowl front gangoons into the squad behind them!
+        const ordered = Array.from(hitActors).sort(
+          (a, b) => distEuclid(p.x, p.y, a.x, a.y) - distEuclid(p.x, p.y, b.x, b.y)
+        );
+        for (const a of ordered) fireSingleAtActor(a, '[Flechette] ');
       }
     } else if (w.fireMode === 'pierce') {
       // Gauss Railgun / Neural Lance pierces every enemy along the line!
@@ -1146,6 +1574,11 @@ export class Game {
       // Single / Burst / Smart
       const shots = w.fireMode === 'burst' ? w.shots || 3 : 1;
       const target = this.getActorAt(tx, ty, sec);
+      if (target && target.isNpc) {
+        this.addLog(`Hold fire! ${target.name} is a friendly city resident.`, 'warn');
+        p.ammo += cost;
+        return false;
+      }
       const beamColor = w.damageType === 'electric' ? '#38bdf8' : w.damageType === 'thermal' ? '#fb923c' : smartCurve ? '#f472b6' : '#fbbf24';
       this.emit({
         type: 'rangedAnim',
@@ -1164,7 +1597,7 @@ export class Game {
       if (target && target !== p) {
         for (let s = 0; s < shots; s++) {
           if (target.hp <= 0) break;
-          fireSingleAtActor(target, shots > 1 ? `[Burst ${s + 1}] ` : '');
+          fireSingleAtActor(target, shots > 1 ? `[Burst ${s + 1}] ` : '', 0.055 + s * 0.068);
         }
       } else {
         this.attackTile(tx, ty, w, true);
@@ -1188,7 +1621,7 @@ export class Game {
     return true;
   }
 
-  damageTile(x, y, dmg) {
+  damageTile(x, y, dmg, fromPlayer = true) {
     const sec = this.currentSector;
     const idx = y * sec.width + x;
     const tile = sec.tiles[idx];
@@ -1198,23 +1631,23 @@ export class Game {
     if (info.explosive === 'fuel') {
       sec.tiles[idx] = TILES.FIRE;
       sec.fireTurns[idx] = 8;
-      this.triggerExplosion(x, y, 2, '4d6+8', 'thermal', 'Fuel Canister Detonates!');
+      this.triggerExplosion(x, y, 2, '4d6+8', 'thermal', 'Fuel Canister Detonates!', false, fromPlayer);
       return;
     }
     if (info.explosive === 'cryo') {
       sec.tiles[idx] = TILES.WATER;
-      this.triggerCryoBlast(x, y, 2);
+      this.triggerCryoBlast(x, y, 2, fromPlayer);
       return;
     }
     if (dmg >= 10) {
       sec.tiles[idx] = TILES.RUBBLE;
       this.addLog(`${info.name} shatters into debris!`, 'info');
-      this.emit({ type: 'shake', amount: 4 });
+      this.emit({ type: 'shake', amount: 1.6 });
       this.emit({ type: 'sound', name: 'hit' });
     }
   }
 
-  applyCombatResult(attacker, defender, weapon, res, prefix = '') {
+  applyCombatResult(attacker, defender, weapon, res, prefix = '', soundDelay = 0) {
     const isPlayerAtk = attacker === this.player;
     const isPlayerDef = defender === this.player;
 
@@ -1233,12 +1666,13 @@ export class Game {
     if (res.glanced || res.penetrations <= 0) {
       this.addLog(`${prefix}${attacker.name}'s ${weapon.name} glances off ${defender.name}'s armor (PV ${res.totalPV} vs AV ${res.targetAV})!`, 'miss');
       this.emit({ type: 'floatText', x: defender.x, y: defender.y, text: 'GLANCE', color: '#aabbcc' });
-      this.emit({ type: 'sound', name: 'glance' });
+      this.emit({ type: 'sound', name: 'glance', delay: soundDelay });
       return;
     }
 
-    // Apply damage through shield -> HP
-    const dealt = this.applyDirectDamage(defender, res.damage, res.damageType, `${prefix}${attacker.name}`);
+    // Apply damage through shield -> HP (ONLY credit player/allies so random NPC faction clashes never grant free XP!)
+    const creditedToPlayer = isPlayerAtk || !!attacker?.isAlly;
+    const dealt = this.applyDirectDamage(defender, res.damage, res.damageType, `${prefix}${attacker.name}`, creditedToPlayer);
     this.emit({
       type: 'hitFlash',
       actorId: isPlayerDef ? 'player' : defender.uid,
@@ -1251,19 +1685,21 @@ export class Game {
     });
     const penTag = res.penetrations > 1 ? ` [${res.penetrations}x PEN!]` : '';
     const critTag = res.crit ? ' CRIT!' : '';
-    this.addLog(
-      `${prefix}${attacker.name} hits ${defender.name} with ${weapon.name} for ${dealt} ${res.damageType} dmg${penTag}${critTag}`,
-      isPlayerAtk ? (res.crit ? 'crit' : 'combat') : 'danger'
-    );
-    this.emit({
-      type: 'floatText',
-      x: defender.x,
-      y: defender.y,
-      text: `${res.penetrations > 1 ? `${res.penetrations}x ` : ''}-${dealt}${res.crit ? '!' : ''}`,
-      color: res.crit ? '#ffd700' : isPlayerDef ? '#ff3355' : '#00f5ff',
-    });
-    this.emit({ type: 'sound', name: res.crit ? 'crit' : 'hit' });
-    if (res.crit || res.penetrations >= 3) this.emit({ type: 'shake', amount: 6 });
+    if (isPlayerAtk || isPlayerDef || attacker?.isAlly || defender?.isAlly || this.currentSector.visible[defender.y * this.currentSector.width + defender.x] === 1) {
+      this.addLog(
+        `${prefix}${attacker.name} hits ${defender.name} with ${weapon.name} for ${dealt} ${res.damageType} dmg${penTag}${critTag}`,
+        isPlayerAtk ? (res.crit ? 'crit' : 'combat') : isPlayerDef ? 'danger' : 'info'
+      );
+      this.emit({
+        type: 'floatText',
+        x: defender.x,
+        y: defender.y,
+        text: `${res.penetrations > 1 ? `${res.penetrations}x ` : ''}-${dealt}${res.crit ? '!' : ''}`,
+        color: res.crit ? '#ffd700' : isPlayerDef ? '#ff3355' : '#00f5ff',
+      });
+    }
+    this.emit({ type: 'sound', name: res.crit ? 'crit' : 'hit', delay: soundDelay });
+    if ((isPlayerAtk || isPlayerDef) && (res.crit || res.penetrations >= 3)) this.emit({ type: 'shake', amount: 2.4 });
 
     // On-hit statuses & Armor Shred
     if (defender.hp > 0) {
@@ -1289,17 +1725,20 @@ export class Game {
       if (res.damageType === 'electric') {
         const sec = this.currentSector;
         if (sec.tiles[defender.y * sec.width + defender.x] === TILES.WATER) {
-          this.conductWaterShock(defender.x, defender.y, Math.round(res.damage * 0.65), defender);
+          this.conductWaterShock(defender.x, defender.y, Math.round(res.damage * 0.65), defender, creditedToPlayer);
         }
       }
     }
   }
 
-  applyDirectDamage(target, amount, damageType = 'kinetic', sourceLabel = '') {
-    if (amount <= 0) return 0;
+  applyDirectDamage(target, amount, damageType = 'kinetic', sourceLabel = '', fromPlayer = false) {
+    if (!target || target.isNpc || amount <= 0) return 0;
+    if (fromPlayer && target !== this.player && !target.isAlly) {
+      target.lastDamagedByPlayer = true;
+    }
     let remaining = amount;
 
-    // Neural attacks bypass shields? Actually EMP shreds shields faster!
+    // Neural attacks bypass shields; EMP shreds shields faster!
     if (target.shield > 0 && damageType !== 'neural') {
       const shieldMult = damageType === 'electric' ? 1.5 : 1.0;
       const shieldAbsorb = Math.min(target.shield, Math.round(remaining * shieldMult));
@@ -1325,7 +1764,7 @@ export class Game {
       if (target === this.player) {
         this.handlePlayerLethal(sourceLabel);
       } else {
-        this.handleEnemyDeath(target);
+        this.handleEnemyDeath(target, !!fromPlayer || !!target.lastDamagedByPlayer);
       }
     }
     return amount;
@@ -1372,7 +1811,7 @@ export class Game {
     this.emit({ type: 'sound', name: 'death' });
   }
 
-  handleEnemyDeath(enemy) {
+  handleEnemyDeath(enemy, creditedToPlayer = false) {
     const p = this.player;
     const sec = this.currentSector;
     enemy.hp = 0;
@@ -1382,18 +1821,33 @@ export class Game {
       return;
     }
 
+    // If two random hostile factions killed each other with ZERO player involvement:
+    // drop loot on the floor as normal, but grant NO XP, NO kill count, and NO contract progress!
+    if (!creditedToPlayer) {
+      if (sec.visible[enemy.y * sec.width + enemy.x] === 1) {
+        this.addLog(`[Faction Clash] ${enemy.name} was taken down in crossfire.`, 'info');
+        this.emit({ type: 'deathBurst', x: enemy.x, y: enemy.y, color: enemy.color, isRobotic: enemy.isRobotic });
+      }
+      if (enemy.isBoss || this.rng.chance(0.4)) {
+        const drops = generateLootDrop(this.rng, Math.max(sec.tier, enemy.tier), enemy.isBoss);
+        for (const it of drops) {
+          sec.items.push({ x: enemy.x, y: enemy.y, item: it });
+        }
+      }
+      return;
+    }
+
     p.kills++;
-    const eddies = enemy.eddies || 22;
-    p.eddies += eddies;
-    const ammoDrop = this.rng.int(2, 5);
+    const ammoDrop = this.rng.int(2, 4);
     p.ammo += ammoDrop;
-    this.gainXP(enemy.xp || 38);
-    this.addLog(`${enemy.name} neutralized! (+${enemy.xp} XP, +${eddies}€$, +${ammoDrop} Cells)`, 'kill');
+    const xpGain = Math.max(8, Math.round(enemy.xp || 24));
+    this.gainXP(xpGain);
+    this.addLog(`${enemy.name} neutralized! (+${xpGain} XP, +${ammoDrop} Cells)`, 'kill');
     this.emit({ type: 'sound', name: 'kill' });
     this.emit({ type: 'deathBurst', x: enemy.x, y: enemy.y, color: enemy.color, isRobotic: enemy.isRobotic });
 
-    // Loot drop
-    if (enemy.isBoss || this.rng.chance(0.55)) {
+    // Loot drop (money is earned by hauling loot/contraband to sell or completing Fixer missions!)
+    if (enemy.isBoss || this.rng.chance(0.58)) {
       const drops = generateLootDrop(this.rng, Math.max(sec.tier, enemy.tier), enemy.isBoss);
       for (const it of drops) {
         sec.items.push({ x: enemy.x, y: enemy.y, item: it });
@@ -1425,7 +1879,7 @@ export class Game {
     while (p.xp >= p.nextXp) {
       p.xp -= p.nextXp;
       p.level++;
-      p.nextXp = Math.round(p.nextXp * 1.48);
+      p.nextXp = Math.round(p.nextXp * 1.62);
       p.statPoints += 2;
       p.skillPoints += 1;
       if (p.level % 2 === 0) {
@@ -1508,6 +1962,8 @@ export class Game {
         const leapFromY = p.y;
         p.x = landing.x;
         p.y = landing.y;
+        p.fx = landing.x + 0.5;
+        p.fy = landing.y + 0.5;
         this.emit({ type: 'slide', actorId: 'player', fromX: leapFromX, fromY: leapFromY, toX: landing.x, toY: landing.y, duration: 0.16, arc: true });
         this.addLog(`APEX LEAP onto ${target.name}!`, 'crit');
         this.emit({ type: 'sound', name: 'slash' });
@@ -1543,10 +1999,10 @@ export class Game {
         this.emit({ type: 'sound', name: 'hack' });
         this.emit({ type: 'floatText', x: target.x, y: target.y, text: `BURN -${dmg}`, color: '#39ff14' });
         this.addLog(`SYNAPSE BURNOUT fries ${target.name} for ${dmg} neural damage!`, 'crit');
-        this.applyDirectDamage(target, dmg, 'neural', 'Synapse Burnout');
+        this.applyDirectDamage(target, dmg, 'neural', 'Synapse Burnout', true);
         if (target.hp <= 0) {
           // Neural detonation on kill!
-          this.triggerExplosion(target.x, target.y, 1, '2d6+4', 'electric', 'Cyberware Overload!');
+          this.triggerExplosion(target.x, target.y, 1, '2d6+4', 'electric', 'Cyberware Overload!', false, true);
         }
         commitCost();
         return true;
@@ -1561,7 +2017,7 @@ export class Game {
         if (target.isBoss) {
           this.addLog('Boss Black-ICE firewall blocks full Hijack — dealing heavy EMP Stun instead!', 'warn');
           target.statuses.empStun = 3;
-          this.applyDirectDamage(target, 18, 'neural', 'Daemon Hijack');
+          this.applyDirectDamage(target, 18, 'neural', 'Daemon Hijack', true);
           commitCost();
           return true;
         }
@@ -1635,6 +2091,9 @@ export class Game {
           templateId: dKey,
           x: spot.x,
           y: spot.y,
+          fx: spot.x + 0.5,
+          fy: spot.y + 0.5,
+          rtAttackCd: 0.25,
           hp: Math.round(tpl.hp * scale),
           maxHp: Math.round(tpl.hp * scale),
           shield: 0,
@@ -1666,17 +2125,19 @@ export class Game {
         this.emit({ type: 'beam', x1: p.x, y1: p.y, x2: tx, y2: ty, color: '#ffd000' });
         this.emit({ type: 'sound', name: 'grapple' });
 
-        if (target && target !== p) {
+        if (target && target !== p && !target.isNpc) {
           // Yank enemy next to player + Stun 2 + Impact damage!
           const pullPos = this.findAdjacentFreeTile(p.x, p.y, target.x, target.y);
           if (pullPos) {
             target.x = pullPos.x;
             target.y = pullPos.y;
+            target.fx = pullPos.x + 0.5;
+            target.fy = pullPos.y + 0.5;
           }
           const dmg = this.rng.rollDice('2d6+4');
           target.statuses.empStun = Math.max(target.statuses.empStun || 0, 2);
           this.addLog(`MAG-GRAPPLE yanks ${target.name} into melee range (-${dmg} dmg, STUNNED 2t)!`, 'crit');
-          this.applyDirectDamage(target, dmg, 'kinetic', 'Mag-Grapple');
+          this.applyDirectDamage(target, dmg, 'kinetic', 'Mag-Grapple', true);
           commitCost();
           return true;
         }
@@ -1693,6 +2154,8 @@ export class Game {
         this.afterimages.push({ x: p.x, y: p.y, alpha: 0.85, color: '#ffd000' });
         p.x = dest.x;
         p.y = dest.y;
+        p.fx = dest.x + 0.5;
+        p.fy = dest.y + 0.5;
         this.addLog(`Zipped across the battlefield via Mag-Grapple!`, 'info');
         commitCost();
         return true;
@@ -1712,18 +2175,20 @@ export class Game {
         const jFromY = p.y;
         p.x = tx;
         p.y = ty;
+        p.fx = tx + 0.5;
+        p.fy = ty + 0.5;
         this.emit({ type: 'slide', actorId: 'player', fromX: jFromX, fromY: jFromY, toX: tx, toY: ty, duration: 0.2, arc: true });
         this.emit({ type: 'shockwave', x: tx, y: ty, radius: 2, color: '#ff6a00' });
-        this.emit({ type: 'shake', amount: 8 });
+        this.emit({ type: 'shake', amount: 3.4 });
         this.emit({ type: 'sound', name: 'explosion' });
         this.addLog('ROCKET SLAM! Kinetic shockwave rocks the area!', 'crit');
         for (const en of sec.enemies.slice()) {
           if (en.hp <= 0 || en.isAlly) continue;
           if (distChebyshev(tx, ty, en.x, en.y) <= 1) {
             const dmg = this.rng.rollDice('3d6+5');
-            this.applyDirectDamage(en, dmg, 'kinetic', 'Rocket Slam');
+            this.applyDirectDamage(en, dmg, 'kinetic', 'Rocket Slam', true);
             if (en.hp > 0) {
-              this.knockbackActor(en, Math.sign(en.x - tx), Math.sign(en.y - ty), 2);
+              this.knockbackActor(en, Math.sign(en.x - tx), Math.sign(en.y - ty), 2, 0, true);
             }
           }
         }
@@ -1736,7 +2201,7 @@ export class Game {
         p.capacitorCharge = 0;
         const baseDmg = this.rng.rollDice('2d8+8') + charge;
         this.emit({ type: 'shockwave', x: p.x, y: p.y, radius: 3, color: '#33bbff' });
-        this.emit({ type: 'shake', amount: 7 });
+        this.emit({ type: 'shake', amount: 3.0 });
         this.emit({ type: 'sound', name: 'emp' });
         this.addLog(`EMP NOVA unleashed! (Capacitor Bonus +${charge}, Radius 3)`, 'crit');
         for (const en of sec.enemies.slice()) {
@@ -1746,7 +2211,7 @@ export class Game {
             const d = Math.round(baseDmg * mult);
             en.statuses.empStun = Math.max(en.statuses.empStun || 0, 3);
             this.emit({ type: 'floatText', x: en.x, y: en.y, text: `EMP -${d}`, color: '#33bbff' });
-            this.applyDirectDamage(en, d, 'electric', 'EMP Nova');
+            this.applyDirectDamage(en, d, 'electric', 'EMP Nova', true);
           }
         }
         commitCost();
@@ -1781,7 +2246,7 @@ export class Game {
         const bonus = Math.round(vented * 0.45);
         this.addLog(`THERMAL PURGE! Vented ${vented} Heat as a molten plasma cone (+${bonus} dmg)!`, 'crit');
         this.emit({ type: 'sound', name: 'explosion' });
-        this.emit({ type: 'shake', amount: 6 });
+        this.emit({ type: 'shake', amount: 2.8 });
 
         for (let y = Math.max(1, p.y - 4); y <= Math.min(sec.height - 2, p.y + 4); y++) {
           for (let x = Math.max(1, p.x - 4); x <= Math.min(sec.width - 2, p.x + 4); x++) {
@@ -1801,7 +2266,7 @@ export class Game {
                 actor.armorShredded = Math.min(8, (actor.armorShredded || 0) + 2);
                 actor.statuses.burn = 4;
                 this.emit({ type: 'floatText', x, y, text: `PLASMA -${dmg}`, color: '#ff5500' });
-                this.applyDirectDamage(actor, dmg, 'thermal', 'Plasma Vent');
+                this.applyDirectDamage(actor, dmg, 'thermal', 'Plasma Vent', true);
               }
             }
           }
@@ -1811,11 +2276,6 @@ export class Game {
       }
 
       case 'nanite_surge': {
-        if (p.bits < 2) {
-          this.addLog('Need 2 Tinker Bits to run Nanite Surge!', 'warn');
-          return false;
-        }
-        p.bits -= 2;
         const heal = Math.round(p.maxHp * 0.35);
         p.hp = Math.min(p.maxHp, p.hp + heal);
         p.heat = Math.max(0, p.heat - 35);
@@ -1858,6 +2318,8 @@ export class Game {
     if (anc.sectorKey === this.currentSector.key) {
       p.x = anc.x;
       p.y = anc.y;
+      p.fx = anc.x + 0.5;
+      p.fy = anc.y + 0.5;
     }
     p.hp = Math.max(1, anc.hp);
     p.shield = anc.shield;
@@ -1874,12 +2336,38 @@ export class Game {
 
   // === EXPLOSIONS, CRYO, WATER CONDUCTION, HAZARDS ===
 
-  triggerExplosion(cx, cy, radius, dice, dmgType, label) {
+  triggerFlashbang(cx, cy, radius, dice = '1d6+2', fromPlayer = true) {
+    const sec = this.currentSector;
+    this.addLog(`CONCUSSION FLASHBANG! Blinding shockwave (Radius ${radius})!`, 'crit');
+    this.emit({ type: 'shockwave', x: cx, y: cy, radius, color: '#f8fafc' });
+    this.emit({ type: 'shake', amount: 3.0 });
+    this.emit({ type: 'sound', name: 'explosion' });
+    let stunned = 0;
+    for (let y = Math.max(1, cy - radius); y <= Math.min(sec.height - 2, cy + radius); y++) {
+      for (let x = Math.max(1, cx - radius); x <= Math.min(sec.width - 2, cx + radius); x++) {
+        if (distEuclid(cx, cy, x, y) > radius + 0.4) continue;
+        const actor = this.getActorAt(x, y, sec);
+        if (actor && !actor.isNpc && actor !== this.player) {
+          actor.statuses = actor.statuses || {};
+          actor.statuses.empStun = Math.max(actor.statuses.empStun || 0, 3);
+          actor.armorShredded = Math.min(8, (actor.armorShredded || 0) + 1);
+          const dmg = this.rng.rollDice(dice);
+          this.emit({ type: 'floatText', x, y, text: `FLASHED 3t!`, color: '#f8fafc' });
+          this.applyDirectDamage(actor, dmg, 'kinetic', 'Flashbang', fromPlayer);
+          stunned++;
+        }
+      }
+    }
+    if (stunned > 0) this.addLog(`Blinded & staggered ${stunned} hostile(s) for 3 turns!`, 'crit');
+  }
+
+  triggerExplosion(cx, cy, radius, dice, dmgType, label, breachWalls = false, fromPlayer = true) {
     const sec = this.currentSector;
     this.addLog(`${label} (Radius ${radius})`, 'danger');
     this.emit({ type: 'explosion', x: cx, y: cy, radius, color: dmgType === 'electric' ? '#33bbff' : '#ff6600' });
-    this.emit({ type: 'shake', amount: 9 });
+    this.emit({ type: 'shake', amount: breachWalls ? 4.8 : 3.8 });
     this.emit({ type: 'sound', name: 'explosion' });
+    this.alertNearbyEnemies(cx, cy, 12);
 
     for (let y = Math.max(1, cy - radius); y <= Math.min(sec.height - 2, cy + radius); y++) {
       for (let x = Math.max(1, cx - radius); x <= Math.min(sec.width - 2, cx + radius); x++) {
@@ -1890,8 +2378,8 @@ export class Game {
 
         if (x !== cx || y !== cy) {
           if (info.explosive) {
-            this.damageTile(x, y, 20);
-          } else if (info.destructible) {
+            this.damageTile(x, y, 20, fromPlayer);
+          } else if (info.destructible || (breachWalls && tile === TILES.WALL)) {
             sec.tiles[idx] = TILES.RUBBLE;
           }
         }
@@ -1913,13 +2401,13 @@ export class Game {
           if (dmgType === 'acid') {
             actor.armorShredded = Math.min(8, (actor.armorShredded || 0) + 3);
           }
-          this.applyDirectDamage(actor, dmg, dmgType, label);
+          this.applyDirectDamage(actor, dmg, dmgType, label, fromPlayer);
         }
       }
     }
   }
 
-  triggerCryoBlast(cx, cy, radius) {
+  triggerCryoBlast(cx, cy, radius, fromPlayer = true) {
     const sec = this.currentSector;
     this.addLog('CRYO TANK RUPTURES! Freezing vapor coats the area!', 'info');
     this.emit({ type: 'shockwave', x: cx, y: cy, radius, color: '#00f5ff' });
@@ -1937,13 +2425,13 @@ export class Game {
           this.addLog('Cryo mist instantly cools your cybernetics to 0 Heat!', 'heal');
         } else if (actor) {
           actor.statuses.empStun = Math.max(actor.statuses.empStun || 0, 2);
-          this.applyDirectDamage(actor, this.rng.rollDice('2d6+3'), 'electric', 'Cryo Blast');
+          this.applyDirectDamage(actor, this.rng.rollDice('2d6+3'), 'electric', 'Cryo Blast', fromPlayer);
         }
       }
     }
   }
 
-  conductWaterShock(startX, startY, dmg, ignoreActor) {
+  conductWaterShock(startX, startY, dmg, ignoreActor, fromPlayer = false) {
     const sec = this.currentSector;
     const visited = new Set([`${startX},${startY}`]);
     const queue = [{ x: startX, y: startY }];
@@ -1961,7 +2449,7 @@ export class Game {
           const act = this.getActorAt(nx, ny, sec);
           if (act && act !== ignoreActor && act.hp > 0) {
             shocked++;
-            this.applyDirectDamage(act, dmg, 'electric', 'Electrified Coolant');
+            this.applyDirectDamage(act, dmg, 'electric', 'Electrified Coolant', fromPlayer);
             this.emit({ type: 'floatText', x: nx, y: ny, text: `ARC -${dmg}`, color: '#33bbff' });
           }
         }
@@ -1986,22 +2474,104 @@ export class Game {
     }
   }
 
-  knockbackActor(actor, dx, dy, steps) {
-    if (actor.immobile || (dx === 0 && dy === 0)) return;
+  knockbackActor(actor, dx, dy, steps, depth = 0, fromPlayer = true) {
+    if (!actor || actor.hp <= 0 || actor.immobile || actor.isNpc || (dx === 0 && dy === 0) || steps <= 0) return;
     const sec = this.currentSector;
+    const startX = actor.x;
+    const startY = actor.y;
+    const actorId = actor === this.player ? 'player' : actor.uid;
+
     for (let i = 0; i < steps; i++) {
+      if (actor.hp <= 0) break;
       const nx = actor.x + dx;
       const ny = actor.y + dy;
-      if (this.isWalkable(nx, ny, sec)) {
-        actor.x = nx;
-        actor.y = ny;
-      } else {
-        // Wall slam crush bonus!
-        const slam = 14;
-        this.addLog(`${actor.name} slams into a wall for +${slam} crush damage!`, 'crit');
-        this.applyDirectDamage(actor, slam, 'kinetic', 'Wall Slam');
+      if (nx < 0 || nx >= sec.width || ny < 0 || ny >= sec.height) break;
+
+      const idx = ny * sec.width + nx;
+      const tile = sec.tiles[idx];
+      const info = getTileInfo(tile);
+      const occupant = this.getActorAt(nx, ny, sec);
+      const rem = steps - i;
+
+      // 1. Domino collision with another gangoon / unit!
+      if (occupant && occupant !== actor) {
+        if (!occupant.isNpc) {
+          const domDmg = 10 + rem * 4;
+          this.addLog(`DOMINO SLAM! ${actor.name} crashes into ${occupant.name} (${domDmg} dmg each)!`, 'crit');
+          this.emit({ type: 'floatText', x: occupant.x, y: occupant.y, text: `DOMINO -${domDmg}!`, color: '#fbbf24' });
+          this.emit({ type: 'impactBurst', x: occupant.x, y: occupant.y, count: 14, color: '#fbbf24', speed: 3.6 });
+          this.emit({ type: 'sound', name: 'wall_slam', delay: 0.05 });
+          this.emit({ type: 'shake', amount: 2.6 });
+          this.applyDirectDamage(actor, domDmg, 'kinetic', 'Domino Collision', fromPlayer);
+          this.applyDirectDamage(occupant, domDmg, 'kinetic', 'Domino Collision', fromPlayer);
+          if (occupant.hp > 0 && depth < 1) {
+            this.knockbackActor(occupant, dx, dy, 1, depth + 1, fromPlayer);
+          }
+        }
         break;
       }
+
+      // 2. Barrel bowling — slamming a gangoon into a fuel or cryo canister detonates it!
+      if (info.explosive) {
+        this.addLog(`BARREL BOWLING! ${actor.name} smashes into ${info.name} — DETONATION!`, 'crit');
+        this.emit({ type: 'shake', amount: 3.0 });
+        this.damageTile(nx, ny, 25, fromPlayer);
+        break;
+      }
+
+      // 3. Smashing straight through Glass Walls or Cover Crates!
+      if (tile === TILES.GLASS_WALL || tile === TILES.CRATE) {
+        sec.tiles[idx] = TILES.RUBBLE;
+        actor.x = nx;
+        actor.y = ny;
+        const shardDmg = 8;
+        this.addLog(`${actor.name} CRASHES THROUGH ${info.name} (+${shardDmg} shard dmg)!`, 'crit');
+        this.emit({ type: 'floatText', x: nx, y: ny, text: tile === TILES.GLASS_WALL ? `SHATTER -${shardDmg}!` : `SMASH -${shardDmg}!`, color: tile === TILES.GLASS_WALL ? '#38bdf8' : '#fb923c' });
+        this.emit({ type: 'impactBurst', x: nx, y: ny, count: 18, color: tile === TILES.GLASS_WALL ? '#7dd3fc' : '#d97706', speed: 4.0 });
+        this.emit({ type: 'sound', name: 'shatter', delay: 0.04 });
+        this.emit({ type: 'shake', amount: 2.1 });
+        this.applyDirectDamage(actor, shardDmg, 'kinetic', 'Shatter Impact', fromPlayer);
+        this.updateFOV();
+        continue;
+      }
+
+      // 4. Open floor / doorway / hazard tile — fly backward!
+      if (info.walkable) {
+        actor.x = nx;
+        actor.y = ny;
+        if (tile === TILES.FIRE || tile === TILES.ACID || tile === TILES.LASER_GATE) {
+          this.applyTileHazard(actor, sec);
+        }
+        continue;
+      }
+
+      // 5. Concrete / Neon Wall Slam — heavy crush damage + 1-turn STAGGER!
+      const slam = 12 + rem * 5;
+      this.addLog(`WALL SLAM! ${actor.name} crashes into concrete for +${slam} dmg & STAGGERS!`, 'crit');
+      this.emit({ type: 'floatText', x: actor.x, y: actor.y, text: `WALL SLAM -${slam}!`, color: '#ff3b5c' });
+      this.emit({ type: 'impactBurst', x: actor.x, y: actor.y, count: 16, color: '#cbd5e1', speed: 3.5 });
+      this.emit({ type: 'sound', name: 'wall_slam', delay: 0.05 });
+      this.emit({ type: 'shake', amount: 2.5 });
+      if (actor.hp > 0) {
+        actor.statuses = actor.statuses || {};
+        actor.statuses.empStun = Math.max(actor.statuses.empStun || 0, 1);
+      }
+      this.applyDirectDamage(actor, slam, 'kinetic', 'Wall Slam', fromPlayer);
+      break;
+    }
+
+    if (actor.x !== startX || actor.y !== startY) {
+      actor.fx = actor.x + 0.5;
+      actor.fy = actor.y + 0.5;
+      this.emit({
+        type: 'slide',
+        actorId,
+        fromX: startX,
+        fromY: startY,
+        toX: actor.x,
+        toY: actor.y,
+        duration: 0.14,
+      });
     }
   }
 
@@ -2049,12 +2619,18 @@ export class Game {
       }
     }
 
-    const eddies = 35 + sec.tier * 25 + this.rng.int(0, 30);
-    const bits = 2 + sec.tier;
-    p.eddies += eddies;
-    p.bits += bits;
-    this.gainXP(45 + sec.tier * 15);
-    this.addLog(`TERMINAL BREACHED! +${eddies}€$, +${bits} Tinker Bits. Disabled ${lasersDisabled} laser gates & fried ${turretsFried} turrets!`, 'crit');
+    const datashard = createValuable(sec.tier >= 3 ? 'neuro_chip' : 'corp_keycard');
+    let lootNote = '';
+    if (datashard) {
+      if (this.addItemToInventory(p, datashard, null, true)) {
+        lootNote = ` Extracted ${datashard.name} (fence for €$).`;
+      } else {
+        sec.items.push({ x: p.x, y: p.y, item: datashard });
+        lootNote = ` Dropped ${datashard.name} at feet.`;
+      }
+    }
+    this.gainXP(18 + sec.tier * 8);
+    this.addLog(`TERMINAL BREACHED! Disabled ${lasersDisabled} laser gates & fried ${turretsFried} turrets!${lootNote}`, 'crit');
     this.emit({ type: 'sound', name: 'hack' });
     this.emit({ type: 'floatText', x, y, text: 'BREACHED!', color: '#39ff14' });
 
@@ -2080,20 +2656,153 @@ export class Game {
     for (let i = 0; i < count; i++) {
       const drops = generateLootDrop(this.rng, sec.tier + (this.rng.chance(0.35) ? 1 : 0), false);
       for (const it of drops) {
-        this.addItemToInventory(this.player, it);
+        if (!this.addItemToInventory(this.player, it, null, true)) {
+          sec.items.push({ x, y, item: it });
+        }
         lootNames.push(it.name);
       }
     }
-    const eddies = 20 + sec.tier * 20;
-    this.player.eddies += eddies;
-    this.addLog(`Looted Cyber-Stash: ${lootNames.join(', ')} (+${eddies}€$)!`, 'loot');
+    this.addLog(`Looted Cyber-Stash: ${lootNames.join(', ')}!`, 'loot');
     this.emit({ type: 'sound', name: 'loot' });
     this.emit({ type: 'floatText', x, y, text: 'LOOT!', color: '#ffb800' });
     this.spendPlayerEnergy(500);
     return true;
   }
 
-  // === INVENTORY, EQUIPMENT, CONSUMABLES, CYBERNETICS, TINKERING ===
+  // === SPATIAL 2D TETRIS-GRID STORAGE ENGINE (Probably-Stolen Style) ===
+
+  getInventoryGridDims() {
+    return { cols: INV_GRID_COLS, rows: INV_GRID_ROWS };
+  }
+
+  getStorageStats(p = this.player) {
+    this.ensureSpatialGrid(p);
+    let usedCells = 0;
+    let totalValue = 0;
+    let valuableValue = 0;
+    let valuableCount = 0;
+    for (const it of p.inventory) {
+      const { w, h } = getItemGridDims(it);
+      usedCells += w * h;
+      const val = (it.value || 0) * (it.count || 1);
+      totalValue += val;
+      if (it.kind === 'valuable') {
+        valuableValue += val;
+        valuableCount++;
+      }
+    }
+    return {
+      cols: INV_GRID_COLS,
+      rows: INV_GRID_ROWS,
+      totalCells: INV_GRID_COLS * INV_GRID_ROWS,
+      usedCells,
+      totalValue,
+      valuableValue,
+      valuableCount,
+    };
+  }
+
+  canPlaceItemAt(p, item, gx, gy, rotated = !!item.rotated, ignoreUid = item?.uid) {
+    const { cols, rows } = this.getInventoryGridDims();
+    const { w, h } = getItemGridDims({ ...item, rotated: !!rotated });
+    if (!Number.isInteger(gx) || !Number.isInteger(gy)) return { ok: false, outOfBounds: true, blockers: [] };
+    if (gx < 0 || gy < 0 || gx + w > cols || gy + h > rows) {
+      return { ok: false, outOfBounds: true, blockers: [] };
+    }
+    const blockers = new Set();
+    for (const other of p.inventory) {
+      if (other.uid === ignoreUid) continue;
+      if (!Number.isInteger(other.gridX) || !Number.isInteger(other.gridY)) continue;
+      const od = getItemGridDims(other);
+      const overlaps =
+        gx < other.gridX + od.w &&
+        gx + w > other.gridX &&
+        gy < other.gridY + od.h &&
+        gy + h > other.gridY;
+      if (overlaps) blockers.add(other);
+    }
+    return { ok: blockers.size === 0, outOfBounds: false, blockers: Array.from(blockers), w, h };
+  }
+
+  findFreeSpatialPlacement(p, item, preferredXY = null) {
+    const { cols, rows } = this.getInventoryGridDims();
+    const dims = getItemGridDims(item);
+    const orientations = dims.w === dims.h ? [!!item.rotated] : [!!item.rotated, !item.rotated];
+
+    if (preferredXY && Number.isInteger(preferredXY.x) && Number.isInteger(preferredXY.y)) {
+      for (const rot of orientations) {
+        const chk = this.canPlaceItemAt(p, item, preferredXY.x, preferredXY.y, rot, item.uid);
+        if (chk.ok) return { x: preferredXY.x, y: preferredXY.y, rotated: rot };
+      }
+    }
+
+    for (const rot of orientations) {
+      const { w, h } = getItemGridDims({ ...item, rotated: rot });
+      for (let y = 0; y <= rows - h; y++) {
+        for (let x = 0; x <= cols - w; x++) {
+          const chk = this.canPlaceItemAt(p, item, x, y, rot, item.uid);
+          if (chk.ok) return { x, y, rotated: rot };
+        }
+      }
+    }
+    return null;
+  }
+
+  ensureSpatialGrid(p = this.player) {
+    const { cols, rows } = this.getInventoryGridDims();
+    // Validate existing placements first, reset invalid/overlapping items cleanly
+    const placed = [];
+    for (const it of p.inventory) {
+      const { w, h } = getItemGridDims(it);
+      let valid =
+        Number.isInteger(it.gridX) &&
+        Number.isInteger(it.gridY) &&
+        it.gridX >= 0 &&
+        it.gridY >= 0 &&
+        it.gridX + w <= cols &&
+        it.gridY + h <= rows;
+      if (valid) {
+        for (const o of placed) {
+          const od = getItemGridDims(o);
+          if (
+            it.gridX < o.gridX + od.w &&
+            it.gridX + w > o.gridX &&
+            it.gridY < o.gridY + od.h &&
+            it.gridY + h > o.gridY
+          ) {
+            valid = false;
+            break;
+          }
+        }
+      }
+      if (valid) {
+        placed.push(it);
+      } else {
+        it.gridX = null;
+        it.gridY = null;
+      }
+    }
+
+    // Place any unplaced items using bin-packing scan
+    for (const it of p.inventory) {
+      if (it.gridX === null || it.gridY === null) {
+        const pref = Number.isInteger(it.gridSlot)
+          ? { x: it.gridSlot % cols, y: Math.floor(it.gridSlot / cols) }
+          : null;
+        const spot = this.findFreeSpatialPlacement(p, it, pref);
+        if (spot) {
+          it.gridX = spot.x;
+          it.gridY = spot.y;
+          it.rotated = spot.rotated;
+          if (!Number.isInteger(it.gridSlot)) it.gridSlot = spot.y * cols + spot.x;
+        } else {
+          // Emergency fallback for legacy saves overflowing 10x7
+          it.gridX = 0;
+          it.gridY = 0;
+        }
+      }
+    }
+  }
 
   ensureInventoryGridSlots(p = this.player) {
     const used = new Set();
@@ -2112,6 +2821,7 @@ export class Game {
         used.add(next);
       }
     }
+    this.ensureSpatialGrid(p);
   }
 
   findFreeGridSlot(p = this.player, preferred = null) {
@@ -2123,6 +2833,117 @@ export class Game {
     let idx = 0;
     while (used.has(idx)) idx++;
     return idx;
+  }
+
+  moveInventoryItemToXY(uid, gx, gy, rotated = null) {
+    const p = this.player;
+    this.ensureSpatialGrid(p);
+    const item = p.inventory.find((i) => i.uid === uid);
+    if (!item) return false;
+
+    const targetRot = rotated !== null ? !!rotated : !!item.rotated;
+    const chk = this.canPlaceItemAt(p, item, gx, gy, targetRot, item.uid);
+
+    if (chk.ok) {
+      item.gridX = gx;
+      item.gridY = gy;
+      item.rotated = targetRot;
+      item.gridSlot = gy * INV_GRID_COLS + gx;
+      this.emit({ type: 'sound', name: 'equip' });
+      return true;
+    }
+
+    // Smart single-item swap if dragging directly onto 1 blocking item!
+    if (!chk.outOfBounds && chk.blockers.length === 1) {
+      const other = chk.blockers[0];
+      const oldX = item.gridX;
+      const oldY = item.gridY;
+      const oldRot = !!item.rotated;
+      const oOldX = other.gridX;
+      const oOldY = other.gridY;
+      const oOldRot = !!other.rotated;
+
+      // Temporarily park moving item at target and try placing blocker at moving item's old spot or nearest free
+      item.gridX = gx;
+      item.gridY = gy;
+      item.rotated = targetRot;
+      other.gridX = null;
+      other.gridY = null;
+      const swapSpot = this.findFreeSpatialPlacement(p, other, { x: oldX, y: oldY });
+      if (swapSpot) {
+        other.gridX = swapSpot.x;
+        other.gridY = swapSpot.y;
+        other.rotated = swapSpot.rotated;
+        other.gridSlot = swapSpot.y * INV_GRID_COLS + swapSpot.x;
+        item.gridSlot = gy * INV_GRID_COLS + gx;
+        this.emit({ type: 'sound', name: 'equip' });
+        return true;
+      }
+      // Revert if blocker can't fit
+      item.gridX = oldX;
+      item.gridY = oldY;
+      item.rotated = oldRot;
+      other.gridX = oOldX;
+      other.gridY = oOldY;
+      other.rotated = oOldRot;
+    }
+
+    return false;
+  }
+
+  rotateInventoryItem(uid) {
+    const p = this.player;
+    this.ensureSpatialGrid(p);
+    const item = p.inventory.find((i) => i.uid === uid);
+    if (!item) return false;
+    const dims = getItemGridDims(item);
+    if (dims.w === dims.h) return false; // 1x1 or 2x2 square items don't change footprint
+
+    const nextRot = !item.rotated;
+    const nextDims = getItemGridDims({ ...item, rotated: nextRot });
+    // Clamp slightly inward if rotating right next to right/bottom wall of case!
+    const clampedX = Math.min(item.gridX, INV_GRID_COLS - nextDims.w);
+    const clampedY = Math.min(item.gridY, INV_GRID_ROWS - nextDims.h);
+
+    if (this.moveInventoryItemToXY(uid, clampedX, clampedY, nextRot)) {
+      return true;
+    }
+    // Otherwise try finding nearest open spot in rotated orientation
+    const oldX = item.gridX;
+    const oldY = item.gridY;
+    const oldRot = !!item.rotated;
+    item.gridX = null;
+    item.gridY = null;
+    item.rotated = nextRot;
+    const spot = this.findFreeSpatialPlacement(p, item, { x: clampedX, y: clampedY });
+    if (spot && spot.rotated === nextRot) {
+      item.gridX = spot.x;
+      item.gridY = spot.y;
+      item.rotated = nextRot;
+      item.gridSlot = spot.y * INV_GRID_COLS + spot.x;
+      this.emit({ type: 'sound', name: 'equip' });
+      return true;
+    }
+    item.gridX = oldX;
+    item.gridY = oldY;
+    item.rotated = oldRot;
+    this.addLog(`No room to rotate ${item.name} in storage case.`, 'warn');
+    return false;
+  }
+
+  dropInventoryItem(uid) {
+    const p = this.player;
+    const sec = this.currentSector;
+    const idx = p.inventory.findIndex((i) => i.uid === uid);
+    if (idx === -1) return false;
+    const [item] = p.inventory.splice(idx, 1);
+    delete item.gridX;
+    delete item.gridY;
+    delete item.gridSlot;
+    sec.items.push({ x: p.x, y: p.y, item });
+    this.addLog(`Dropped ${item.name} onto the floor.`, 'info');
+    this.emit({ type: 'sound', name: 'equip' });
+    return true;
   }
 
   moveInventoryItemToGridSlot(uid, targetSlot) {
@@ -2139,11 +2960,16 @@ export class Game {
     if (occupant) {
       occupant.gridSlot = oldSlot;
     }
+    const gx = targetSlot % INV_GRID_COLS;
+    const gy = Math.floor(targetSlot / INV_GRID_COLS);
+    this.moveInventoryItemToXY(uid, gx, gy);
+    item.gridSlot = targetSlot;
+    if (occupant) occupant.gridSlot = oldSlot;
     return true;
   }
 
   sortInventoryGrid(p = this.player) {
-    const kindRank = { cybernetic: 0, melee: 1, ranged: 2, armor: 3, consumable: 4 };
+    const kindRank = { cybernetic: 0, mod: 1, melee: 2, ranged: 3, armor: 4, valuable: 5, consumable: 6 };
     const rarRank = { legendary: 0, epic: 1, rare: 2, uncommon: 3, common: 4 };
     p.inventory.sort((a, b) => {
       const ka = kindRank[a.kind] ?? 9;
@@ -2155,6 +2981,29 @@ export class Game {
       if ((b.value || 0) !== (a.value || 0)) return (b.value || 0) - (a.value || 0);
       return (a.name || '').localeCompare(b.name || '');
     });
+
+    // Clear spatial coords & tightly bin-pack largest items first (Tetris Auto-Pack!)
+    for (const it of p.inventory) {
+      it.gridX = null;
+      it.gridY = null;
+      it.rotated = false;
+    }
+    const packOrder = p.inventory.slice().sort((a, b) => {
+      const da = getItemGridDims(a);
+      const db = getItemGridDims(b);
+      const areaDiff = db.w * db.h - da.w * da.h;
+      if (areaDiff !== 0) return areaDiff;
+      return (b.value || 0) - (a.value || 0);
+    });
+    for (const it of packOrder) {
+      const spot = this.findFreeSpatialPlacement(p, it);
+      if (spot) {
+        it.gridX = spot.x;
+        it.gridY = spot.y;
+        it.rotated = spot.rotated;
+      }
+    }
+
     let cybIdx = 0;
     p.inventory.forEach((it, idx) => {
       it.gridSlot = idx;
@@ -2163,30 +3012,6 @@ export class Game {
       }
     });
     return true;
-  }
-
-  getSalvageableJunk(p = this.player) {
-    return p.inventory.filter(
-      (it) =>
-        ['melee', 'ranged', 'armor'].includes(it.kind) &&
-        it.rarity === 'common' &&
-        (!it.mods || it.mods.length === 0)
-    );
-  }
-
-  salvageJunkItems() {
-    const junk = this.getSalvageableJunk(this.player);
-    if (junk.length === 0) {
-      this.addLog('No unmodded Scrap (Common) gear to bulk-salvage.', 'info');
-      return { count: 0, totalBits: 0 };
-    }
-    const beforeBits = this.player.bits;
-    for (const it of junk) {
-      this.salvageItem(it.uid);
-    }
-    const totalBits = this.player.bits - beforeBits;
-    this.addLog(`BULK SALVAGE: Dismantled ${junk.length} Scrap items into +${totalBits} Tinker Bits!`, 'loot');
-    return { count: junk.length, totalBits };
   }
 
   getFloorItemsUnderPlayer() {
@@ -2202,24 +3027,39 @@ export class Game {
     if (maxdoc) {
       return this.useConsumable(maxdoc.uid);
     }
-    if (this.hasCyber('autodoc_rig') && (p.cooldowns.nanite_surge || 0) === 0 && p.bits >= 2) {
+    if (this.hasCyber('autodoc_rig') && (p.cooldowns.nanite_surge || 0) === 0 && p.ram >= 3) {
       return this.useAbility('nanite_surge');
     }
-    this.addLog('No MaxDoc Injector available (visit Kestrel Arms or press [R] out of combat to Rest).', 'warn');
+    this.addLog('No MaxDoc Injector available (visit an Arms Dealer or press [R] out of combat to Rest).', 'warn');
     return false;
   }
 
-  addItemToInventory(p, item, preferredSlot = null) {
-    if (!item) return;
+  addItemToInventory(p, item, preferredSlot = null, enforceSpace = false) {
+    if (!item) return false;
     if (item.stackable) {
       const existing = p.inventory.find((i) => i.id === item.id && i.stackable);
       if (existing) {
         existing.count = (existing.count || 1) + (item.count || 1);
-        return;
+        return true;
       }
+    }
+    this.ensureSpatialGrid(p);
+    const prefXY =
+      Number.isInteger(preferredSlot) && preferredSlot >= 0
+        ? { x: preferredSlot % INV_GRID_COLS, y: Math.floor(preferredSlot / INV_GRID_COLS) }
+        : null;
+    const spot = this.findFreeSpatialPlacement(p, item, prefXY);
+    if (!spot && enforceSpace) {
+      return false;
+    }
+    if (spot) {
+      item.gridX = spot.x;
+      item.gridY = spot.y;
+      item.rotated = spot.rotated;
     }
     item.gridSlot = this.findFreeGridSlot(p, preferredSlot);
     p.inventory.push(item);
+    return true;
   }
 
   isEquipmentSlotValidForItem(item, slot) {
@@ -2267,11 +3107,20 @@ export class Game {
     }
 
     const vacatedGridSlot = item.gridSlot;
+    const vacatedXY = Number.isInteger(item.gridX) && Number.isInteger(item.gridY) ? { x: item.gridX, y: item.gridY } : null;
     p.inventory.splice(idx, 1);
     const prev = p.equipment[slot];
     delete item.gridSlot;
+    delete item.gridX;
+    delete item.gridY;
     p.equipment[slot] = item;
     if (prev) {
+      const spot = this.findFreeSpatialPlacement(p, prev, vacatedXY);
+      if (spot) {
+        prev.gridX = spot.x;
+        prev.gridY = spot.y;
+        prev.rotated = spot.rotated;
+      }
       prev.gridSlot = this.findFreeGridSlot(p, vacatedGridSlot);
       p.inventory.push(prev);
     }
@@ -2315,6 +3164,16 @@ export class Game {
         this.emit({ type: 'sound', name: 'equip' });
         return true;
       }
+    }
+    const prefXY =
+      Number.isInteger(targetGridSlot) && targetGridSlot >= 0
+        ? { x: targetGridSlot % INV_GRID_COLS, y: Math.floor(targetGridSlot / INV_GRID_COLS) }
+        : null;
+    const spot = this.findFreeSpatialPlacement(p, item, prefXY);
+    if (spot) {
+      item.gridX = spot.x;
+      item.gridY = spot.y;
+      item.rotated = spot.rotated;
     }
     item.gridSlot = this.findFreeGridSlot(p, targetGridSlot);
     p.inventory.push(item);
@@ -2365,6 +3224,18 @@ export class Game {
         this.spendPlayerEnergy(400);
         return true;
       }
+      case 'adrenaline': {
+        const healAmt = Math.round(p.maxHp * 0.3);
+        p.hp = Math.min(p.maxHp, p.hp + healAmt);
+        p.shield = Math.min(p.maxShield + 20, p.shield + 20);
+        p.statuses.stim = Math.max(p.statuses.stim || 0, 6);
+        this.addLog(`BLACK-LACE ADRENALINE! +${healAmt} HP, +20 Overshield, 6t Stim!`, 'crit');
+        this.emit({ type: 'floatText', x: p.x, y: p.y, text: 'ADRENALINE!', color: '#f472b6' });
+        this.emit({ type: 'sound', name: 'sandevistan' });
+        consumeOne();
+        this.spendPlayerEnergy(400);
+        return true;
+      }
       case 'ammo': {
         p.ammo += item.amount || 18;
         this.addLog(`Loaded +${item.amount || 18} Energy Cells.`, 'loot');
@@ -2384,10 +3255,15 @@ export class Game {
           this.addLog('Target out of throw range!', 'warn');
           return false;
         }
-        const dmgType = item.grenadeType === 'emp' ? 'electric' : item.grenadeType === 'acid' ? 'acid' : 'thermal';
+        const gType = item.grenadeType || 'frag';
         consumeOne();
         this.emit({ type: 'beam', x1: p.x, y1: p.y, x2: tx, y2: ty, color: item.color, curved: true });
-        this.triggerExplosion(tx, ty, item.radius || 2, item.damage || '3d6+6', dmgType, item.name);
+        if (gType === 'flash') {
+          this.triggerFlashbang(tx, ty, item.radius || 3, item.damage || '1d6+2');
+        } else {
+          const dmgType = gType === 'emp' ? 'electric' : gType === 'acid' ? 'acid' : 'thermal';
+          this.triggerExplosion(tx, ty, item.radius || 2, item.damage || '3d6+6', dmgType, item.name, gType === 'breach');
+        }
         this.spendPlayerEnergy(800);
         return true;
       }
@@ -2396,7 +3272,7 @@ export class Game {
   }
 
   canInstallCyberneticsHere() {
-    return this.currentSector.safe || this.hasCyber('autodoc_rig');
+    return this.currentSector.safe || this.hasCyber('autodoc_rig') || this.isNearOpenRipperdoc();
   }
 
   installCybernetic(uid, targetSlot = null) {
@@ -2445,7 +3321,7 @@ export class Game {
       p.ram = p.maxRam;
     }
     this.addLog(`CHROME INSTALLED: ${def.name} wired into [${def.slot.toUpperCase()}]!`, 'crit');
-    this.emit({ type: 'sound', name: 'levelup' });
+    this.emit({ type: 'sound', name: 'surgery' });
     this.emit({ type: 'autosave' });
     return true;
   }
@@ -2466,80 +3342,188 @@ export class Game {
     this.addItemToInventory(p, createCyberneticItem(existingId), targetGridSlot);
     this.recalcPlayerStats(p, false);
     this.addLog(`Removed ${CYBERNETICS[existingId].name} and stored in backpack.`, 'info');
-    this.emit({ type: 'sound', name: 'equip' });
+    this.emit({ type: 'sound', name: 'extract' });
     return true;
   }
 
-  salvageItem(uid) {
-    const p = this.player;
-    const idx = p.inventory.findIndex((i) => i.uid === uid);
-    if (idx === -1) return false;
-    const item = p.inventory[idx];
-    let yieldBits = getSalvageYield(item);
-    let bonus = 0;
-    if (this.hasCyber('autodoc_rig')) bonus += 0.5;
-    if (this.hasSkill('tinker_craft')) bonus += 0.4;
-    yieldBits = Math.max(1, Math.round(yieldBits * (1 + bonus)));
-    p.inventory.splice(idx, 1);
-    p.bits += yieldBits;
-    this.addLog(`Salvaged ${item.name} into +${yieldBits} Tinker Bits.`, 'loot');
-    this.emit({ type: 'sound', name: 'equip' });
-    return true;
-  }
-
-  modItem(uid, modId) {
-    const p = this.player;
-    const mod = WEAPON_MODS.find((m) => m.id === modId);
-    if (!mod) return false;
-    if (p.bits < mod.bitCost) {
-      this.addLog(`Need ${mod.bitCost} Tinker Bits (have ${p.bits}). Salvage loot to get Bits!`, 'warn');
-      return false;
-    }
-    const allItems = [...Object.values(p.equipment).filter(Boolean), ...p.inventory];
-    const item = allItems.find((i) => i.uid === uid);
-    if (!item) return false;
+  canAttachModItem(modItem, targetItem) {
+    if (!modItem || modItem.kind !== 'mod' || !targetItem) return false;
+    const modDef = WEAPON_MODS.find((m) => m.id === (modItem.modId || modItem.id));
+    if (!modDef) return false;
     const validTarget =
-      (mod.target === 'weapon' && (item.kind === 'melee' || item.kind === 'ranged')) ||
-      mod.target === item.kind;
-    if (!validTarget) {
-      this.addLog(`${mod.name} cannot be applied to ${item.name}.`, 'warn');
-      return false;
-    }
-    const maxSlots = (item.maxMods || 1) + (this.hasSkill('tinker_craft') ? 1 : 0);
-    if ((item.mods?.length || 0) >= maxSlots) {
-      this.addLog(`${item.name} has no free Mod Sockets (${maxSlots} max).`, 'warn');
-      return false;
-    }
-    item.maxMods = maxSlots;
-    if (!applyModToItem(item, mod)) {
-      this.addLog(`Mod already installed on ${item.name}.`, 'warn');
-      return false;
-    }
-    p.bits -= mod.bitCost;
-    this.recalcPlayerStats(p, false);
-    this.addLog(`TINKERED: Installed ${mod.name} onto ${item.name}!`, 'crit');
-    this.emit({ type: 'sound', name: 'levelup' });
+      (modDef.target === 'weapon' && (targetItem.kind === 'melee' || targetItem.kind === 'ranged')) ||
+      modDef.target === targetItem.kind;
+    if (!validTarget) return false;
+    const maxSlots = (targetItem.maxMods || 1) + (this.hasSkill('gunsmith_master') ? 1 : 0);
+    if ((targetItem.mods?.length || 0) >= maxSlots) return false;
+    if (targetItem.mods?.includes(modDef.id)) return false;
     return true;
   }
 
-  // === SHOPS, CONTRACTS, LEVELING ===
+  attachModItem(modUid, targetUidOrSlot) {
+    const p = this.player;
+    const mIdx = p.inventory.findIndex((i) => i.uid === modUid && i.kind === 'mod');
+    if (mIdx === -1) return false;
+    const modItem = p.inventory[mIdx];
+    const modDef = WEAPON_MODS.find((m) => m.id === (modItem.modId || modItem.id));
+    if (!modDef) return false;
 
-  generateShopStock(level = 1) {
-    const tier = clamp(Math.ceil(level / 2), 1, 5);
+    let target = p.equipment[targetUidOrSlot] || null;
+    if (!target) {
+      const allItems = [...Object.values(p.equipment).filter(Boolean), ...p.inventory];
+      target = allItems.find((i) => i.uid === targetUidOrSlot) || null;
+    }
+    if (!target) return false;
+
+    const validTarget =
+      (modDef.target === 'weapon' && (target.kind === 'melee' || target.kind === 'ranged')) ||
+      modDef.target === target.kind;
+    if (!validTarget) {
+      this.addLog(`${modDef.name} cannot be attached to ${target.name}.`, 'warn');
+      return false;
+    }
+    const maxSlots = (target.maxMods || 1) + (this.hasSkill('gunsmith_master') ? 1 : 0);
+    if ((target.mods?.length || 0) >= maxSlots) {
+      this.addLog(`${target.name} has no free Mod Sockets (${maxSlots} max).`, 'warn');
+      return false;
+    }
+    target.maxMods = maxSlots;
+    if (!applyModToItem(target, modDef)) {
+      this.addLog(`${modDef.name} is already installed on ${target.name}.`, 'warn');
+      return false;
+    }
+
+    p.inventory.splice(mIdx, 1);
+    this.recalcPlayerStats(p, false);
+    this.addLog(`MOD ATTACHED: Installed ${modDef.name} onto ${target.name}!`, 'crit');
+    this.emit({ type: 'sound', name: 'equip' });
+    this.emit({ type: 'autosave' });
+    return true;
+  }
+
+  // === SPECIALIZED CITY VENDORS, SHOPS, CONTRACTS, LEVELING ===
+
+  generateAllVendorStocks(level = 1) {
+    const stocks = {};
+    for (const npc of NPC_DEFINITIONS) {
+      if (npc.role === 'ripperdoc' || npc.role === 'gunrunner') {
+        stocks[npc.id] = this.generateVendorStock(npc, level);
+      }
+    }
+    return stocks;
+  }
+
+  generateVendorStock(npcDef, level = 1) {
+    if (!npcDef) return [];
+    if (npcDef.role === 'ripperdoc') {
+      const ids = npcDef.cyberStock || CYBERNETIC_LIST.map((c) => c.id);
+      return ids.map((cid) => createCyberneticItem(cid)).filter(Boolean);
+    }
+
     const items = [];
-    for (let i = 0; i < 4; i++) items.push(generateEquipment(this.rng, tier));
-    items.push(createConsumable('maxdoc'));
-    items.push(createConsumable('coolant'));
-    items.push(createConsumable('stim'));
-    items.push(createConsumable('frag_grenade'));
-    items.push(createConsumable('emp_grenade'));
-    items.push(createConsumable('ammo_pack'));
-    items.push(createConsumable('license_wedge'));
+    const tierBonus = npcDef.id === 'null_pointer' ? 4 : npcDef.id === 'garrick_foundry' ? 3 : npcDef.id === 'sable_ballistics' ? 2 : 1;
+    const rarPick = (t) => (t >= 4 ? 'epic' : t === 3 ? 'rare' : t === 2 ? 'uncommon' : 'common');
+
+    // Curated weapons unique to this gunrunner!
+    for (const wid of npcDef.gunStock || []) {
+      const mTpl = MELEE_TEMPLATES.find((t) => t.id === wid);
+      const rTpl = RANGED_TEMPLATES.find((t) => t.id === wid);
+      const tpl = mTpl || rTpl;
+      if (!tpl) continue;
+      const kind = mTpl ? 'melee' : 'ranged';
+      const baseGen = generateEquipment(this.rng, Math.max(tpl.tier, tierBonus), kind, rarPick(Math.max(tpl.tier, tierBonus)));
+      // Keep the vendor's exact weapon archetype while preserving rarity scaling
+      const item = {
+        ...tpl,
+        uid: `vnd_${npcDef.id}_${wid}_${this.rng.int(100, 999)}`,
+        kind,
+        rarity: baseGen.rarity,
+        color: baseGen.color,
+        pv: tpl.pv + (baseGen.rarity === 'epic' ? 3 : baseGen.rarity === 'rare' ? 2 : baseGen.rarity === 'uncommon' ? 1 : 0),
+        mods: [],
+        maxMods: baseGen.maxMods || 1,
+        value: Math.round(tpl.value * (baseGen.rarity === 'epic' ? 2.1 : baseGen.rarity === 'rare' ? 1.6 : baseGen.rarity === 'uncommon' ? 1.25 : 1.0)),
+      };
+      items.push(item);
+    }
+
+    // Curated armor unique to this dealer!
+    for (const aid of npcDef.armorStock || []) {
+      const tpl = ARMOR_TEMPLATES.find((t) => t.id === aid);
+      if (!tpl) continue;
+      const rar = rarPick(Math.max(tpl.tier, tierBonus));
+      const avBonus = rar === 'epic' ? 2 : rar === 'rare' ? 1 : 0;
+      items.push({
+        ...tpl,
+        uid: `vnd_${npcDef.id}_${aid}_${this.rng.int(100, 999)}`,
+        kind: 'armor',
+        rarity: rar,
+        color: rar === 'epic' ? '#c45cff' : rar === 'rare' ? '#00d9ff' : rar === 'uncommon' ? '#39ff14' : '#9fb3c8',
+        av: tpl.av + avBonus,
+        mods: [],
+        maxMods: rar === 'epic' || rar === 'rare' ? 2 : 1,
+        value: Math.round(tpl.value * (rar === 'epic' ? 1.9 : rar === 'rare' ? 1.45 : 1.15)),
+      });
+    }
+
+    // Curated Weapon & Armor Mod items!
+    for (const mid of npcDef.modStock || []) {
+      const m = createWeaponModItem(mid);
+      if (m) items.push(m);
+    }
+
+    // Curated consumables
+    for (const cid of npcDef.consumableStock || ['maxdoc', 'ammo_pack']) {
+      const c = createConsumable(cid);
+      if (c) items.push(c);
+    }
     return items;
   }
 
+  getVendorStock(npcId) {
+    if (!this.vendorStocks) this.vendorStocks = this.generateAllVendorStocks(this.player?.level || 1);
+    if (!this.vendorStocks[npcId]) {
+      const def = getNpcById(npcId);
+      if (def) this.vendorStocks[npcId] = this.generateVendorStock(def, this.player?.level || 1);
+    }
+    return this.vendorStocks[npcId] || [];
+  }
+
+  getActiveRipperdocDef() {
+    const sec = this.currentSector;
+    // If activeVendorId is a ripperdoc in this sector, prefer them
+    if (this.activeVendorId) {
+      const vDef = getNpcById(this.activeVendorId);
+      if (vDef && vDef.role === 'ripperdoc' && sec?.npcs?.some((n) => n.npcId === vDef.id)) {
+        return vDef;
+      }
+    }
+    // Otherwise check if there's any ripperdoc in the current sector
+    const secRipper = sec?.npcs?.find((n) => n.role === 'ripperdoc');
+    if (secRipper) return getNpcById(secRipper.npcId);
+    // Fallback to Doc Vex
+    return getNpcById('doc_vex');
+  }
+
+  getActiveGunrunnerDef() {
+    const sec = this.currentSector;
+    if (this.activeVendorId) {
+      const vDef = getNpcById(this.activeVendorId);
+      if (vDef && vDef.role === 'gunrunner' && sec?.npcs?.some((n) => n.npcId === vDef.id)) {
+        return vDef;
+      }
+    }
+    const secGun = sec?.npcs?.find((n) => n.role === 'gunrunner');
+    if (secGun) return getNpcById(secGun.npcId);
+    return getNpcById('kestrel_arms');
+  }
+
+  generateShopStock(level = 1) {
+    return this.generateVendorStock(getNpcById('kestrel_arms'), level);
+  }
+
   generateRipperStock() {
-    // Doc Vex stocks ALL 14 cybernetics (sorted by tier) plus License Wedges so any build is reachable!
+    // Full catalog fallback (while each Ripperdoc carries their specialized cyberStock!)
     return CYBERNETIC_LIST.slice()
       .sort((a, b) => a.tier - b.tier)
       .map((c) => createCyberneticItem(c.id));
@@ -2551,7 +3535,28 @@ export class Game {
   }
 
   getSellPrice(item) {
-    return Math.max(5, Math.round((item.value || 30) * 0.45));
+    const gunsmithBonus = this.hasSkill('gunsmith_master') ? 0.15 : 0;
+    const egoBonus = clamp(statMod(this.getPlayerStat('EGO')) * 0.03, -0.08, 0.18);
+    if (item?.kind === 'valuable') {
+      return Math.max(12, Math.round((item.value || 50) * (0.65 + egoBonus + gunsmithBonus)));
+    }
+    return Math.max(4, Math.round((item.value || 30) * (0.28 + egoBonus * 0.5 + gunsmithBonus)));
+  }
+
+  sellAllValuables() {
+    const vals = this.player.inventory.filter((i) => i.kind === 'valuable');
+    if (vals.length === 0) return { count: 0, total: 0 };
+    let total = 0;
+    for (const v of vals) {
+      const price = this.getSellPrice(v);
+      const idx = this.player.inventory.indexOf(v);
+      if (idx !== -1) this.player.inventory.splice(idx, 1);
+      this.player.eddies += price;
+      total += price;
+    }
+    this.addLog(`FENCED CONTRABAND: Sold ${vals.length} valuable(s) for +${total}€$!`, 'loot');
+    this.emit({ type: 'sound', name: 'loot' });
+    return { count: vals.length, total };
   }
 
   buyFromStock(stockList, uid) {
@@ -2566,6 +3571,8 @@ export class Game {
     this.player.eddies -= price;
     if (item.kind === 'consumable') {
       this.addItemToInventory(this.player, createConsumable(item.id));
+    } else if (item.kind === 'mod') {
+      this.addItemToInventory(this.player, createWeaponModItem(item.modId || item.id));
     } else {
       stockList.splice(idx, 1);
       this.addItemToInventory(this.player, item);
@@ -2609,7 +3616,6 @@ export class Game {
     c.claimed = true;
     const p = this.player;
     p.eddies += c.rewardEddies || 0;
-    p.bits += c.rewardBits || 0;
     if (c.rewardXp) this.gainXP(c.rewardXp);
     if (c.rewardLicense) {
       p.licenseCap += 1;
@@ -2620,13 +3626,31 @@ export class Game {
       this.addItemToInventory(p, createCyberneticItem(cyb.id));
       this.addLog(`Contract Bonus Chrome: ${cyb.name}!`, 'loot');
     }
+    if (c.rewardMod) {
+      const mod = this.rng.pick(WEAPON_MODS);
+      this.addItemToInventory(p, createWeaponModItem(mod.id));
+      this.addLog(`Contract Bonus Mod: ${mod.name}!`, 'loot');
+    }
     if (c.rewardRep) {
       for (const [f, val] of Object.entries(c.rewardRep)) {
         this.factions[f] = (this.factions[f] || 0) + val;
       }
     }
-    this.addLog(`Claimed contract "${c.title}": +${c.rewardEddies}€$, +${c.rewardBits} Bits!`, 'crit');
+    this.addLog(`MISSION PAYOUT "${c.title}": +${c.rewardEddies}€$!`, 'crit');
     this.emit({ type: 'sound', name: 'levelup' });
+    return true;
+  }
+
+  requestNewContract() {
+    const activeCount = this.contracts.filter((c) => !c.claimed).length;
+    if (activeCount >= 6) {
+      this.addLog('Complete & claim an active mission before taking more contracts.', 'warn');
+      return false;
+    }
+    const fresh = generateRepeatableContract(this.rng, this.player.level);
+    this.contracts.unshift(fresh);
+    this.addLog(`NEW CONTRACT POSTED: "${fresh.title}" (+${fresh.rewardEddies}€$).`, 'system');
+    this.emit({ type: 'sound', name: 'scan' });
     return true;
   }
 
@@ -2653,6 +3677,23 @@ export class Game {
   }
 
   // === ENEMY & ALLIED DRONE AI ===
+
+  alertNearbyEnemies(originX, originY, radius = 9) {
+    const sec = this.currentSector;
+    if (!sec || sec.safe) return;
+    let newlyAlerted = 0;
+    for (const en of sec.enemies) {
+      if (en.hp <= 0 || en.isAlly || !this.isHostileToPlayer(en)) continue;
+      if (distEuclid(originX, originY, en.x, en.y) <= radius) {
+        if (!en.alerted) newlyAlerted++;
+        en.alerted = true;
+        en.lastKnownTarget = { x: this.player.x, y: this.player.y };
+      }
+    }
+    if (newlyAlerted >= 2) {
+      this.addLog(`GUNFIRE ECHOES! ${newlyAlerted} nearby gangoons rally toward the firefight!`, 'warn');
+    }
+  }
 
   takeActorTurn(actor) {
     const sec = this.currentSector;
@@ -2751,20 +3792,33 @@ export class Game {
         this.addPlayerHeat(12);
         this.addLog(`${actor.name} runs OVERHEAT daemon on your chrome (+12 Heat)!`, 'danger');
       }
-      this.emit({
-        type: 'rangedAnim',
-        attackerId: actor.uid,
-        x1: actor.x,
-        y1: actor.y,
-        x2: target.x,
-        y2: target.y,
-        color: actor.color,
-        fireMode: actor.ai === 'hacker' ? 'hack' : 'single',
-        damageType: actor.weapon?.damageType || 'kinetic',
-      });
-      this.emit({ type: 'sound', name: actor.ai === 'hacker' ? 'hack' : 'laser' });
-      const res = resolveAttack({ rng: this.rng, attacker: actor, defender: target, weapon: actor.weapon, isRanged: true });
-      this.applyCombatResult(actor, target, actor.weapon, res);
+      // Boss Special Barrage every 3rd combat turn!
+      actor.bossTick = (actor.bossTick || 0) + 1;
+      const bossBurst = actor.isBoss && actor.bossTick % 3 === 0 ? 2 : 1;
+      if (bossBurst > 1) {
+        this.addLog(`BOSS OVERDRIVE! ${actor.name} unleashes a heavy double barrage!`, 'danger');
+        this.emit({ type: 'shake', amount: 2.4 });
+      }
+      for (let b = 0; b < bossBurst; b++) {
+        if (target.hp <= 0) break;
+        this.emit({
+          type: 'rangedAnim',
+          attackerId: actor.uid,
+          x1: actor.x,
+          y1: actor.y,
+          x2: target.x,
+          y2: target.y,
+          color: actor.color,
+          fireMode: actor.ai === 'hacker' ? 'hack' : actor.weapon?.fireMode || 'single',
+          damageType: actor.weapon?.damageType || 'kinetic',
+        });
+        this.emit({ type: 'sound', name: this.getRangedSoundName(actor.weapon, actor), delay: b * 0.09 });
+        const res = resolveAttack({ rng: this.rng, attacker: actor, defender: target, weapon: actor.weapon, isRanged: true });
+        this.applyCombatResult(actor, target, actor.weapon, res, '', 0.055 + b * 0.09);
+        if (res.hit && !res.glanced && actor.weapon?.knockback && target.hp > 0) {
+          this.knockbackActor(target, Math.sign(target.x - actor.x), Math.sign(target.y - actor.y), actor.weapon.knockback, 0, !!actor.isAlly);
+        }
+      }
       return;
     }
 
@@ -2846,6 +3900,823 @@ export class Game {
     }
   }
 
+  // === REAL-TIME TOP-DOWN SHOOTER / SLASHER ENGINE (60 FPS) ===
+
+  syncFloatFromTile(actor) {
+    if (!actor) return;
+    actor.fx = actor.x + 0.5;
+    actor.fy = actor.y + 0.5;
+  }
+
+  isCircleWalkable(fx, fy, radius, sec, isPlayer = false) {
+    const minX = Math.floor(fx - radius);
+    const maxX = Math.floor(fx + radius);
+    const minY = Math.floor(fy - radius);
+    const maxY = Math.floor(fy + radius);
+    for (let ty = minY; ty <= maxY; ty++) {
+      for (let tx = minX; tx <= maxX; tx++) {
+        if (tx < 0 || tx >= sec.width || ty < 0 || ty >= sec.height) return false;
+        const t = sec.tiles[ty * sec.width + tx];
+        if (t === TILES.DOOR_CLOSED && isPlayer) {
+          sec.tiles[ty * sec.width + tx] = TILES.DOOR_OPEN;
+          this.emit({ type: 'sound', name: 'door' });
+          this.updateFOV();
+          continue;
+        }
+        if (t === TILES.STREET_GATE && !isPlayer) return false;
+        if (!getTileInfo(t).walkable) return false;
+      }
+    }
+    return true;
+  }
+
+  moveFloatActor(actor, dx, dy, radius, sec, isPlayer = false) {
+    if (!Number.isFinite(actor.fx)) actor.fx = actor.x + 0.5;
+    if (!Number.isFinite(actor.fy)) actor.fy = actor.y + 0.5;
+    let moved = false;
+
+    if (dx !== 0) {
+      const nx = actor.fx + dx;
+      if (this.isCircleWalkable(nx, actor.fy, radius, sec, isPlayer)) {
+        actor.fx = nx;
+        moved = true;
+      }
+    }
+    if (dy !== 0) {
+      const ny = actor.fy + dy;
+      if (this.isCircleWalkable(actor.fx, ny, radius, sec, isPlayer)) {
+        actor.fy = ny;
+        moved = true;
+      }
+    }
+
+    const newTx = clamp(Math.floor(actor.fx), 0, sec.width - 1);
+    const newTy = clamp(Math.floor(actor.fy), 0, sec.height - 1);
+    const tileChanged = newTx !== actor.x || newTy !== actor.y;
+    actor.x = newTx;
+    actor.y = newTy;
+
+    if (isPlayer && tileChanged) {
+      // Seamless N/S/E/W Street Gate transition on Street Floor!
+      if (sec.tiles[newTy * sec.width + newTx] === TILES.STREET_GATE && this.currentDepth === 1) {
+        if (this.walkAcrossStreetGate(newTx, newTy)) return true;
+      }
+      this.checkRealtimeAutoPickup();
+      this.updateFOV();
+    }
+    return moved;
+  }
+
+  checkRealtimeAutoPickup() {
+    const p = this.player;
+    const sec = this.currentSector;
+    const floorItems = sec.items.filter((it) => it.x === p.x && it.y === p.y);
+    if (floorItems.length === 0) return;
+    const mode = this.settings?.autoPickup || 'consumables';
+    const autoPicked = [];
+    for (const entry of floorItems) {
+      const shouldGrab =
+        mode === 'all' ||
+        (mode === 'consumables' && entry.item.kind === 'consumable');
+      if (!shouldGrab) continue;
+      if (entry.item.subtype === 'ammo') {
+        p.ammo += entry.item.amount || 25;
+        autoPicked.push(`+${entry.item.amount || 25} Cells`);
+        const idx = sec.items.indexOf(entry);
+        if (idx !== -1) sec.items.splice(idx, 1);
+      } else if (this.addItemToInventory(p, entry.item, null, true)) {
+        autoPicked.push(entry.item.name);
+        const idx = sec.items.indexOf(entry);
+        if (idx !== -1) sec.items.splice(idx, 1);
+      }
+    }
+    if (autoPicked.length > 0) {
+      this.addLog(`Grabbed: ${autoPicked.join(', ')}.`, 'loot');
+      this.emit({ type: 'sound', name: 'pickup' });
+    }
+  }
+
+  triggerDash(dirX = 0, dirY = 0) {
+    if (this.gameOver) return false;
+    const p = this.player;
+    if ((p.rtDashCd || 0) > 0 || (p.statuses.empStun || 0) > 0) return false;
+
+    let dx = dirX;
+    let dy = dirY;
+    if (dx === 0 && dy === 0) {
+      dx = Math.cos(p.aimAngle || 0);
+      dy = Math.sin(p.aimAngle || 0);
+    }
+    const len = Math.hypot(dx, dy) || 1;
+    p.rtDashDx = dx / len;
+    p.rtDashDy = dy / len;
+    p.rtDashTimer = 0.14;
+    p.rtInvuln = 0.24;
+    const sdv = (p.statuses.sandevistan || 0) > 0;
+    p.rtDashCd = sdv ? 0.36 : 0.82;
+    if (!sdv && !this.currentSector.safe) this.addPlayerHeat(4);
+
+    this.afterimages.push({ x: p.fx - 0.5, y: p.fy - 0.5, alpha: 0.9, color: sdv ? '#22d3ee' : '#38bdf8' });
+    this.emit({ type: 'sound', name: 'cloak' });
+    return true;
+  }
+
+  getRealtimeWeaponFireDelay(w) {
+    const p = this.player;
+    let cd = 0.3;
+    if (w.fireMode === 'burst') cd = 0.36;
+    else if (w.fireMode === 'cone') cd = 0.56;
+    else if (w.fireMode === 'pierce') cd = 0.72;
+    else if (w.fireMode === 'smart') cd = 0.26;
+    else if (w.isPistol) cd = 0.28;
+    else cd = 0.36;
+
+    if (this.hasSkill('gun_fu')) cd *= 0.75;
+    if ((p.statuses.stim || 0) > 0) cd *= 0.8;
+    if ((p.statuses.sandevistan || 0) > 0) cd *= 0.65;
+    return Math.max(0.11, cd);
+  }
+
+  spawnRealtimeBullet({ fromPlayer, attacker, weapon, x, y, angle, speed, range, color, damageMult = 1, smart = false, knockback = 0, radius = 0.28 }) {
+    this.rtBullets.push({
+      fromPlayer: !!fromPlayer,
+      attacker,
+      weapon,
+      x,
+      y,
+      px: x,
+      py: y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      speed,
+      traveled: 0,
+      maxRange: range,
+      color,
+      damageMult,
+      smart: !!smart,
+      knockback,
+      radius,
+    });
+  }
+
+  fireRealtimeAt(worldX, worldY) {
+    if (this.gameOver) return false;
+    const p = this.player;
+    const sec = this.currentSector;
+    if (sec.safe) return false; // Safe Street Level: no shooting on civic streets!
+    if ((p.rtFireCd || 0) > 0 || (p.statuses.empStun || 0) > 0) return false;
+
+    const w = p.equipment.ranged;
+    if (!w) {
+      return this.slashRealtimeAt(worldX, worldY);
+    }
+    const cost = w.ammoCost || 1;
+    if (p.ammo < cost) {
+      this.addLog(`Out of Energy Cells! Switching to Melee Breach Kick!`, 'warn');
+      return this.slashRealtimeAt(worldX, worldY);
+    }
+
+    p.ammo -= cost;
+    p.rtFireCd = this.getRealtimeWeaponFireDelay(w);
+
+    const isAmbush = (p.statuses.cloak || 0) > 0;
+    if (isAmbush) p.statuses.cloak = 0;
+
+    const angle = Math.atan2(worldY - p.fy, worldX - p.fx);
+    p.aimAngle = angle;
+
+    const shotSound = this.getRangedSoundName(w);
+    this.emit({ type: 'sound', name: shotSound });
+    if (shotSound === 'shotgun' || shotSound === 'railgun') {
+      this.emit({ type: 'shake', amount: shotSound === 'railgun' ? 3.2 : 2.1 });
+    }
+    const noiseRadius = shotSound === 'smart_pistol' ? 6 : shotSound === 'shotgun' || shotSound === 'railgun' ? 12 : 9;
+    this.alertNearbyEnemies(p.x, p.y, noiseRadius);
+
+    const smartCurve = !!(this.hasCyber('smart_optics') || w.smartAuto);
+    const beamColor = w.damageType === 'electric' ? '#38bdf8' : w.damageType === 'thermal' ? '#fb923c' : w.damageType === 'acid' ? '#a3e635' : w.damageType === 'neural' ? '#c084fc' : smartCurve ? '#f472b6' : '#fbbf24';
+
+    // Muzzle flash & shooter recoil
+    this.emit({
+      type: 'rangedAnim',
+      attackerId: 'player',
+      x1: p.fx - 0.5,
+      y1: p.fy - 0.5,
+      x2: p.fx - 0.5 + Math.cos(angle) * 0.8,
+      y2: p.fy - 0.5 + Math.sin(angle) * 0.8,
+      color: beamColor,
+      fireMode: w.fireMode === 'pierce' ? 'pierce_muzzle' : 'rt_muzzle',
+    });
+
+    if (w.fireMode === 'pierce') {
+      // Instant hypersonic Gauss Railgun / Sniper / Neural Lance piercing raycast!
+      const maxR = (w.range || 13) + 0.5;
+      const steps = Math.ceil(maxR * 4);
+      const hitSet = new Set();
+      let endX = p.fx;
+      let endY = p.fy;
+      for (let s = 1; s <= steps; s++) {
+        const dist = s * 0.25;
+        const rx = p.fx + Math.cos(angle) * dist;
+        const ry = p.fy + Math.sin(angle) * dist;
+        const tx = Math.floor(rx);
+        const ty = Math.floor(ry);
+        if (tx < 0 || tx >= sec.width || ty < 0 || ty >= sec.height) break;
+        endX = rx;
+        endY = ry;
+        const t = sec.tiles[ty * sec.width + tx];
+        const info = getTileInfo(t);
+        if (info.explosive) {
+          this.damageTile(tx, ty, 22);
+        } else if (t === TILES.GLASS_WALL || t === TILES.CRATE || (w.destroyWalls && info.destructible)) {
+          this.damageTile(tx, ty, 20);
+          this.updateFOV();
+        } else if (!info.walkable) {
+          this.emit({ type: 'impactBurst', x: tx, y: ty, count: 10, color: beamColor, speed: 3.0 });
+          break;
+        }
+        for (const en of sec.enemies) {
+          if (en.hp <= 0 || en.isAlly || hitSet.has(en.uid)) continue;
+          if (Math.hypot((en.fx ?? en.x + 0.5) - rx, (en.fy ?? en.y + 0.5) - ry) <= 0.62) {
+            hitSet.add(en.uid);
+            this.resolveRealtimeBulletHit(en, w, p, true, isAmbush, w.knockback || 2, angle, dist);
+          }
+        }
+      }
+      this.emit({
+        type: 'rangedAnim',
+        attackerId: 'player',
+        x1: p.fx - 0.5,
+        y1: p.fy - 0.5,
+        x2: endX - 0.5,
+        y2: endY - 0.5,
+        color: beamColor,
+        fireMode: 'pierce',
+        damageType: w.damageType,
+      });
+      return true;
+    }
+
+    if (w.fireMode === 'cone') {
+      // Real-time 5-pellet Shotgun / Acid Breacher blast fan!
+      const pellets = 5;
+      for (let i = 0; i < pellets; i++) {
+        const spread = ((i / (pellets - 1)) - 0.5) * 0.44 + (Math.random() - 0.5) * 0.05;
+        this.spawnRealtimeBullet({
+          fromPlayer: true,
+          attacker: p,
+          weapon: w,
+          x: p.fx + Math.cos(angle) * 0.35,
+          y: p.fy + Math.sin(angle) * 0.35,
+          angle: angle + spread,
+          speed: 25,
+          range: (w.range || 5) + 0.8,
+          color: beamColor,
+          damageMult: 0.42,
+          smart: false,
+          knockback: w.knockback || 2,
+          radius: 0.34,
+        });
+      }
+      return true;
+    }
+
+    if (w.fireMode === 'burst') {
+      // Queue 3 rapid staggered bullets (0ms, 65ms, 130ms) synced with our 3-round SMG audio!
+      const shots = w.shots || 3;
+      p.rtBurstQueue = p.rtBurstQueue || [];
+      for (let s = 0; s < shots; s++) {
+        const spread = (Math.random() - 0.5) * 0.09;
+        if (s === 0) {
+          this.spawnRealtimeBullet({
+            fromPlayer: true,
+            attacker: p,
+            weapon: w,
+            x: p.fx + Math.cos(angle) * 0.35,
+            y: p.fy + Math.sin(angle) * 0.35,
+            angle: angle + spread,
+            speed: 26,
+            range: (w.range || 8) + 1,
+            color: beamColor,
+            smart: smartCurve,
+            knockback: w.knockback || 0,
+          });
+        } else {
+          p.rtBurstQueue.push({
+            delay: s * 0.068,
+            weapon: w,
+            angle: angle + spread,
+            color: beamColor,
+            smart: smartCurve,
+          });
+        }
+      }
+      return true;
+    }
+
+    // Single / Smart / Plasma / EMP Carbine
+    this.spawnRealtimeBullet({
+      fromPlayer: true,
+      attacker: p,
+      weapon: w,
+      x: p.fx + Math.cos(angle) * 0.35,
+      y: p.fy + Math.sin(angle) * 0.35,
+      angle,
+      speed: w.damageType === 'electric' ? 28 : 24,
+      range: (w.range || 9) + 1.2,
+      color: beamColor,
+      smart: smartCurve,
+      knockback: w.knockback || 0,
+    });
+    return true;
+  }
+
+  slashRealtimeAt(worldX, worldY) {
+    if (this.gameOver) return false;
+    const p = this.player;
+    const sec = this.currentSector;
+    if (sec.safe) return false;
+    if ((p.rtMeleeCd || 0) > 0 || (p.statuses.empStun || 0) > 0) return false;
+
+    const mainW = this.getPrimaryMeleeWeapon();
+    const sdv = (p.statuses.sandevistan || 0) > 0;
+    const stim = (p.statuses.stim || 0) > 0;
+    p.rtMeleeCd = Math.max(0.16, 0.32 * (sdv ? 0.65 : 1) * (stim ? 0.8 : 1));
+
+    const angle = Math.atan2(worldY - p.fy, worldX - p.fx);
+    p.aimAngle = angle;
+
+    const hasPistol = this.hasPistolEquipped(p);
+    const isPistolSlinger =
+      hasPistol &&
+      (mainW.isBreachKick ||
+        p.archetypeId === 'gunslinger' ||
+        this.hasSkill('deadeye') ||
+        this.hasSkill('gun_fu'));
+    const kbSteps = Math.max(
+      mainW.knockback || 0,
+      isPistolSlinger ? 3 : hasPistol && !this.hasSkill('blade_mastery') ? 2 : 0
+    );
+
+    const style = kbSteps >= 2 || mainW.destroyWalls ? 'heavy' : mainW.damageType === 'electric' ? 'electric' : 'slash';
+    const col = kbSteps >= 3 ? '#fbbf24' : mainW.color || '#22d3ee';
+
+    this.emit({
+      type: 'meleeAnim',
+      attackerId: 'player',
+      fromX: p.fx - 0.5,
+      fromY: p.fy - 0.5,
+      toX: p.fx - 0.5 + Math.cos(angle) * 1.15,
+      toY: p.fy - 0.5 + Math.sin(angle) * 1.15,
+      color: col,
+      crit: kbSteps >= 3,
+      hit: true,
+      style,
+    });
+    this.emit({ type: 'sound', name: style === 'heavy' ? 'melee_heavy' : 'slash' });
+
+    // Smash glass/crates/barrels directly in front of your swing!
+    const frontX = Math.floor(p.fx + Math.cos(angle) * 1.1);
+    const frontY = Math.floor(p.fy + Math.sin(angle) * 1.1);
+    if (frontX >= 0 && frontX < sec.width && frontY >= 0 && frontY < sec.height) {
+      const ft = sec.tiles[frontY * sec.width + frontX];
+      if (ft === TILES.GLASS_WALL || ft === TILES.CRATE || getTileInfo(ft).explosive || (mainW.destroyWalls && getTileInfo(ft).destructible)) {
+        this.damageTile(frontX, frontY, 20);
+        this.updateFOV();
+      }
+    }
+
+    // Cleave every hostile inside 2.0-tile reach & 130° cone!
+    let hitCount = 0;
+    for (const en of sec.enemies.slice()) {
+      if (en.hp <= 0 || en.isAlly || !this.isHostileToPlayer(en)) continue;
+      const ex = en.fx ?? en.x + 0.5;
+      const ey = en.fy ?? en.y + 0.5;
+      const dist = Math.hypot(ex - p.fx, ey - p.fy);
+      if (dist > 2.05) continue;
+      let diff = Math.abs(Math.atan2(ey - p.fy, ex - p.fx) - angle);
+      if (diff > Math.PI) diff = 2 * Math.PI - diff;
+      if (diff <= 1.18 || dist <= 0.9) {
+        hitCount++;
+        this.performPlayerMelee(en, { freeAction: true });
+      }
+    }
+    return hitCount > 0 || true;
+  }
+
+  resolveRealtimeBulletHit(target, weapon, attacker, fromPlayer, guaranteedCrit = false, knockback = 0, angle = 0, shotDist = 3) {
+    const p = this.player;
+    let bonusHit = fromPlayer && this.hasSkill('deadeye') ? 2 : 0;
+    let bonusPV = fromPlayer ? (this.hasSkill('deadeye') ? 1 : 0) + ((p.statuses.stim || 0) > 0 ? 2 : 0) + (guaranteedCrit ? 6 : 0) : 0;
+    let bonusCrit = fromPlayer ? (this.hasSkill('deadeye') ? 15 : 0) + (this.hasCyber('smart_optics') ? 20 : 0) : 0;
+    const ignoreDV = fromPlayer && (this.hasCyber('smart_optics') || weapon.smartAuto) ? 0.5 : 0;
+
+    const res = resolveAttack({
+      rng: this.rng,
+      attacker,
+      defender: target,
+      weapon,
+      isRanged: true,
+      bonusHit,
+      bonusPV,
+      bonusCritChance: bonusCrit,
+      ignoreDVFraction: ignoreDV,
+      guaranteedCrit,
+    });
+    this.applyCombatResult(attacker, target, weapon, res, '', 0);
+
+    if (res.hit && knockback > 0 && target.hp > 0) {
+      const pbBonus = weapon.fireMode === 'cone' && shotDist <= 2.6 ? 1 : 0;
+      const pushDist = res.glanced ? (pbBonus > 0 ? 1 : 0) : knockback + pbBonus;
+      if (pushDist > 0) {
+        const kx = Math.round(Math.cos(angle));
+        const ky = Math.round(Math.sin(angle));
+        const dx = kx === 0 && ky === 0 ? Math.sign(target.x - attacker.x) : kx;
+        const dy = kx === 0 && ky === 0 ? Math.sign(target.y - attacker.y) : ky;
+        this.knockbackActor(target, dx, dy, pushDist, 0, !!fromPlayer || !!attacker?.isAlly);
+      }
+    }
+  }
+
+  updateRealtimeBullets(dt, enemyScale) {
+    const sec = this.currentSector;
+    const p = this.player;
+
+    for (let i = this.rtBullets.length - 1; i >= 0; i--) {
+      const b = this.rtBullets[i];
+      if (!b || !Number.isFinite(b.x) || !Number.isFinite(b.y) || !Number.isFinite(b.speed) || b.speed <= 0) {
+        this.rtBullets.splice(i, 1);
+        continue;
+      }
+      const stepDt = b.fromPlayer ? dt : dt * enemyScale;
+
+      // Smart-bullet gentle homing toward nearest visible hostile
+      if (b.fromPlayer && b.smart) {
+        let best = null;
+        let bestD = 4.2;
+        for (const en of sec.enemies) {
+          if (en.hp <= 0 || en.isAlly || !this.isHostileToPlayer(en)) continue;
+          const d = Math.hypot((en.fx ?? en.x + 0.5) - b.x, (en.fy ?? en.y + 0.5) - b.y);
+          if (d < bestD) {
+            bestD = d;
+            best = en;
+          }
+        }
+        if (best) {
+          const desired = Math.atan2((best.fy ?? best.y + 0.5) - b.y, (best.fx ?? best.x + 0.5) - b.x);
+          const cur = Math.atan2(b.vy, b.vx);
+          const diff = Math.atan2(Math.sin(desired - cur), Math.cos(desired - cur));
+          const nextA = cur + clamp(diff, -8 * stepDt, 8 * stepDt);
+          b.vx = Math.cos(nextA) * b.speed;
+          b.vy = Math.sin(nextA) * b.speed;
+        }
+      }
+
+      b.px = b.x;
+      b.py = b.y;
+      const moveDist = b.speed * stepDt;
+      b.x += b.vx * stepDt;
+      b.y += b.vy * stepDt;
+      b.traveled += moveDist;
+
+      const tx = Math.floor(b.x);
+      const ty = Math.floor(b.y);
+      if (b.traveled >= b.maxRange || tx < 0 || tx >= sec.width || ty < 0 || ty >= sec.height) {
+        this.rtBullets.splice(i, 1);
+        continue;
+      }
+
+      // Tile collision (barrels explode, glass/crates shatter, walls spark!)
+      const tile = sec.tiles[ty * sec.width + tx];
+      const info = getTileInfo(tile);
+      if (!info.walkable) {
+        if (info.explosive) {
+          this.damageTile(tx, ty, 20);
+        } else if (tile === TILES.GLASS_WALL) {
+          sec.tiles[ty * sec.width + tx] = TILES.RUBBLE;
+          this.emit({ type: 'sound', name: 'shatter' });
+          this.emit({ type: 'impactBurst', x: tx, y: ty, count: 14, color: '#7dd3fc', speed: 3.6 });
+          this.updateFOV();
+        } else if (tile === TILES.CRATE && b.knockback >= 2) {
+          this.damageTile(tx, ty, 15);
+        } else {
+          this.emit({ type: 'impactBurst', x: tx, y: ty, count: 5, color: b.color, speed: 2.2 });
+        }
+        this.rtBullets.splice(i, 1);
+        continue;
+      }
+
+      // Actor collision
+      let hit = false;
+      const bAngle = Math.atan2(b.vy, b.vx);
+      if (b.fromPlayer) {
+        for (const en of sec.enemies) {
+          if (en.hp <= 0 || en.isAlly) continue;
+          const ex = en.fx ?? en.x + 0.5;
+          const ey = en.fy ?? en.y + 0.5;
+          if (Math.hypot(ex - b.x, ey - b.y) <= (b.radius || 0.28) + 0.36) {
+            const wMod = b.damageMult < 1 ? { ...b.weapon, damage: '1d5+1' } : b.weapon;
+            this.resolveRealtimeBulletHit(en, wMod, p, true, false, b.knockback, bAngle, b.traveled);
+            hit = true;
+            break;
+          }
+        }
+      } else {
+        // Enemy bullet hitting player (dodge-dash invulnerability frames let you dash through bullets!)
+        if ((p.rtInvuln || 0) <= 0 && Math.hypot(p.fx - b.x, p.fy - b.y) <= 0.42) {
+          this.resolveRealtimeBulletHit(p, b.weapon, b.attacker, false, false, b.knockback, bAngle, b.traveled);
+          hit = true;
+        }
+      }
+
+      if (hit) {
+        this.rtBullets.splice(i, 1);
+      }
+    }
+  }
+
+  updateRealtimeEnemies(dt, enemyScale) {
+    const sec = this.currentSector;
+    const p = this.player;
+    const edt = dt * enemyScale;
+
+    for (const en of sec.enemies.slice()) {
+      if (en.hp <= 0) continue;
+      if (!Number.isFinite(en.fx)) en.fx = en.x + 0.5;
+      if (!Number.isFinite(en.fy)) en.fy = en.y + 0.5;
+      if ((en.statuses?.empStun || 0) > 0) continue;
+
+      en.rtAttackCd = Math.max(0, (en.rtAttackCd || 0) - edt);
+
+      const target = this.findTargetForActor(en);
+      if (!target) {
+        // Allied drones follow player; alerted gangoons pursue last known gunfire position!
+        const goal = en.isAlly
+          ? { fx: p.fx, fy: p.fy, stopDist: 2.0 }
+          : en.alerted && en.lastKnownTarget
+          ? { fx: en.lastKnownTarget.x + 0.5, fy: en.lastKnownTarget.y + 0.5, stopDist: 0.6 }
+          : null;
+        if (goal && !en.immobile) {
+          const gd = Math.hypot(goal.fx - en.fx, goal.fy - en.fy);
+          if (gd > goal.stopDist) {
+            const spd = (2.8 + ((en.quickness || 100) - 90) * 0.025) * edt;
+            const ang = Math.atan2(goal.fy - en.fy, goal.fx - en.fx);
+            this.moveFloatActor(en, Math.cos(ang) * spd, Math.sin(ang) * spd, 0.27, sec, false);
+          } else if (!en.isAlly) {
+            en.alerted = false;
+            en.lastKnownTarget = null;
+          }
+        }
+        continue;
+      }
+
+      const tfx = target.fx ?? target.x + 0.5;
+      const tfy = target.fy ?? target.y + 0.5;
+      const dist = Math.hypot(tfx - en.fx, tfy - en.fy);
+      const ang = Math.atan2(tfy - en.fy, tfx - en.fx);
+      const hasLOS = hasLineOfSight(en.x, en.y, target.x, target.y, (x, y) => this.isOpaque(x, y, sec));
+
+      // Allied EMP Kamikaze Beetle
+      if (en.ai === 'ally_kamikaze') {
+        if (dist <= 1.2) {
+          this.addLog(`${en.name} DETONATES EMP CORE!`, 'crit');
+          en.hp = 0;
+          this.triggerExplosion(en.x, en.y, 2, '3d6+6', 'electric', 'EMP Beetle');
+          continue;
+        }
+        const spd = 5.4 * edt;
+        this.moveFloatActor(en, Math.cos(ang) * spd, Math.sin(ang) * spd, 0.24, sec, false);
+        continue;
+      }
+
+      // Smooth crowd separation so gangoons fan out instead of overlapping!
+      let sepX = 0;
+      let sepY = 0;
+      for (const other of sec.enemies) {
+        if (other === en || other.hp <= 0) continue;
+        const dx = en.fx - (other.fx ?? other.x + 0.5);
+        const dy = en.fy - (other.fy ?? other.y + 0.5);
+        const od = Math.hypot(dx, dy);
+        if (od > 0.01 && od < 0.85) {
+          sepX += (dx / od) * (0.85 - od) * 2.4;
+          sepY += (dy / od) * (0.85 - od) * 2.4;
+        }
+      }
+
+      // Close melee strike
+      if (dist <= 1.25 && en.rtAttackCd <= 0) {
+        en.rtAttackCd = Math.max(0.55, 1.05 * (100 / (en.quickness || 100)));
+        const res = resolveAttack({ rng: this.rng, attacker: en, defender: target, weapon: en.weapon, isRanged: false });
+        this.emit({
+          type: 'meleeAnim',
+          attackerId: en.uid,
+          targetId: target === p ? 'player' : target.uid,
+          fromX: en.fx - 0.5,
+          fromY: en.fy - 0.5,
+          toX: tfx - 0.5,
+          toY: tfy - 0.5,
+          color: en.color,
+          crit: res.crit,
+          hit: res.hit && !res.glanced,
+          style: en.isBoss ? 'heavy' : 'slash',
+        });
+        this.applyCombatResult(en, target, en.weapon, res);
+        continue;
+      }
+
+      // Ranged real-time bullet attack!
+      const canShoot = (en.range || 1) > 1 && dist <= (en.range || 7) + 0.4 && hasLOS;
+      if (canShoot && en.rtAttackCd <= 0) {
+        en.rtAttackCd = Math.max(0.75, (en.isBoss ? 0.95 : 1.35) * (100 / (en.quickness || 100)));
+        if (en.ai === 'hacker' && target === p && this.rng.chance(0.45)) {
+          this.addPlayerHeat(12);
+          this.addLog(`${en.name} runs OVERHEAT daemon (+12 Heat)!`, 'danger');
+        }
+        this.emit({ type: 'sound', name: this.getRangedSoundName(en.weapon, en) });
+        const pellets = en.weapon?.fireMode === 'cone' ? 3 : en.isBoss ? 2 : 1;
+        for (let k = 0; k < pellets; k++) {
+          const sp = pellets > 1 ? ((k / (pellets - 1)) - 0.5) * 0.28 : (Math.random() - 0.5) * 0.06;
+          this.spawnRealtimeBullet({
+            fromPlayer: en.isAlly,
+            attacker: en,
+            weapon: en.weapon,
+            x: en.fx + Math.cos(ang) * 0.35,
+            y: en.fy + Math.sin(ang) * 0.35,
+            angle: ang + sp,
+            speed: en.isBoss ? 14.5 : 12.0,
+            range: (en.range || 8) + 2,
+            color: en.isAlly ? '#22d3ee' : en.color || '#ff3b5c',
+            knockback: en.weapon?.knockback || 0,
+          });
+        }
+      }
+
+      // Smooth steering movement (ranged enemies hold optimal distance, melee enemies rush!)
+      if (!en.immobile) {
+        const baseSpd = 2.6 + ((en.quickness || 100) - 90) * 0.025;
+        let mx = 0;
+        let my = 0;
+        if (!canShoot || dist > (en.range || 1) * 0.72) {
+          mx = Math.cos(ang) * baseSpd;
+          my = Math.sin(ang) * baseSpd;
+        } else if ((en.range || 1) > 3 && dist < 2.6) {
+          // Ranged gangoon backs up slightly to keep firing space
+          mx = -Math.cos(ang) * baseSpd * 0.65;
+          my = -Math.sin(ang) * baseSpd * 0.65;
+        }
+        const mxStep = (mx + sepX) * edt;
+        const myStep = (my + sepY) * edt;
+        const moved = this.moveFloatActor(en, mxStep, myStep, 0.27, sec, false);
+        en.isMoving = moved && Math.hypot(mxStep, myStep) > 0.002;
+        if (en.isMoving) en.walkCycle = ((en.walkCycle || 0) + edt * 10) % (Math.PI * 2);
+      } else {
+        en.isMoving = false;
+      }
+    }
+
+    sec.enemies = sec.enemies.filter((e) => e.hp > 0);
+  }
+
+  updateRealtime(dt, input = {}) {
+    if (this.gameOver) return false;
+    const p = this.player;
+    const sec = this.currentSector;
+    if (!sec || !p) return false;
+    dt = Number.isFinite(dt) ? Math.max(0, Math.min(0.05, dt)) : 0.016;
+
+    this.rtTime = (this.rtTime || 0) + dt;
+    if (!Number.isFinite(p.fx)) p.fx = (Number.isFinite(p.x) ? p.x : 0) + 0.5;
+    if (!Number.isFinite(p.fy)) p.fy = (Number.isFinite(p.y) ? p.y : 0) + 0.5;
+
+    // 1. Tick player real-time action cooldowns & burst queue
+    p.rtFireCd = Math.max(0, (p.rtFireCd || 0) - dt);
+    p.rtMeleeCd = Math.max(0, (p.rtMeleeCd || 0) - dt);
+    p.rtDashCd = Math.max(0, (p.rtDashCd || 0) - dt);
+    p.rtInvuln = Math.max(0, (p.rtInvuln || 0) - dt);
+
+    if (p.rtBurstQueue && p.rtBurstQueue.length > 0) {
+      for (let i = p.rtBurstQueue.length - 1; i >= 0; i--) {
+        const q = p.rtBurstQueue[i];
+        q.delay -= dt;
+        if (q.delay <= 0) {
+          this.spawnRealtimeBullet({
+            fromPlayer: true,
+            attacker: p,
+            weapon: q.weapon,
+            x: p.fx + Math.cos(q.angle) * 0.35,
+            y: p.fy + Math.sin(q.angle) * 0.35,
+            angle: q.angle,
+            speed: 26,
+            range: (q.weapon.range || 8) + 1,
+            color: q.color,
+            smart: q.smart,
+            knockback: q.weapon.knockback || 0,
+          });
+          p.rtBurstQueue.splice(i, 1);
+        }
+      }
+    }
+
+    // 2. Smooth Player Movement & Dodge-Dash (with Sandevistan boost!)
+    const sdv = (p.statuses.sandevistan || 0) > 0;
+    const stim = (p.statuses.stim || 0) > 0;
+    const enemyScale = sdv ? 0.25 : 1.0;
+
+    if (Number.isFinite(input.aimWorldX) && Number.isFinite(input.aimWorldY)) {
+      p.aimAngle = Math.atan2(input.aimWorldY - p.fy, input.aimWorldX - p.fx);
+    }
+
+    if ((p.statuses.empStun || 0) <= 0) {
+      let movedThisFrame = false;
+      if ((p.rtDashTimer || 0) > 0) {
+        p.rtDashTimer -= dt;
+        const dashSpd = 18.5 * dt;
+        movedThisFrame = this.moveFloatActor(p, p.rtDashDx * dashSpd, p.rtDashDy * dashSpd, 0.26, sec, true);
+        if (Math.abs(p.rtDashDx) > 0.05) p.facingX = p.rtDashDx < 0 ? -1 : 1;
+        if (Math.random() < 0.45) {
+          this.afterimages.push({ x: p.fx - 0.5, y: p.fy - 0.5, alpha: 0.72, color: '#22d3ee' });
+        }
+      } else if (input.moveX || input.moveY) {
+        const len = Math.hypot(input.moveX, input.moveY) || 1;
+        const moveMult = (this.getPlayerMoveSpeed() / 100) * (sdv ? 1.42 : 1) * (stim ? 1.18 : 1);
+        const spd = 6.2 * moveMult * dt;
+        movedThisFrame = this.moveFloatActor(p, (input.moveX / len) * spd, (input.moveY / len) * spd, 0.27, sec, true);
+        if (input.moveX !== 0) p.facingX = input.moveX < 0 ? -1 : 1;
+        if (sdv && Math.random() < 0.3) {
+          this.afterimages.push({ x: p.fx - 0.5, y: p.fy - 0.5, alpha: 0.65, color: '#22d3ee' });
+        }
+      }
+      p.isMoving = movedThisFrame;
+      if (movedThisFrame) {
+        p.walkCycle = ((p.walkCycle || 0) + dt * 13.5) % (Math.PI * 2);
+      } else {
+        p.walkCycle = 0;
+      }
+
+      // Hold-to-fire LMB or hold-to-slash RMB
+      if (input.firing && Number.isFinite(input.aimWorldX)) {
+        this.fireRealtimeAt(input.aimWorldX, input.aimWorldY);
+      }
+      if (input.slashing && Number.isFinite(input.aimWorldX)) {
+        this.slashRealtimeAt(input.aimWorldX, input.aimWorldY);
+      }
+    } else {
+      p.isMoving = false;
+    }
+
+    // 3. Real-time bullets & real-time enemies (paused on safe Street Floors!)
+    this.updateRealtimeBullets(dt, enemyScale);
+    if (!sec.safe) {
+      this.updateRealtimeEnemies(dt, enemyScale);
+    }
+
+    // 4. Smoothly fade afterimages
+    this.afterimages = this.afterimages
+      .map((a) => ({ ...a, alpha: a.alpha - dt * 2.4 }))
+      .filter((a) => a.alpha > 0.04);
+
+    // 5. Smoothly interpolate scheduled NPC positions toward their integer tiles
+    for (const npc of sec.npcs || []) {
+      if (!Number.isFinite(npc.fx)) npc.fx = npc.x + 0.5;
+      if (!Number.isFinite(npc.fy)) npc.fy = npc.y + 0.5;
+      npc.fx += (npc.x + 0.5 - npc.fx) * Math.min(1, dt * 8);
+      npc.fy += (npc.y + 0.5 - npc.fy) * Math.min(1, dt * 8);
+    }
+
+    // 6. 1.0-Second RPG Heartbeat (Heat cooling, RAM/Shield regen, Status DoTs, Cooldowns, City Clock!)
+    this.rtTickAccum = Math.min(2.0, (this.rtTickAccum || 0) + dt);
+    let ticked = false;
+    if (this.rtTickAccum >= 1.0) {
+      this.rtTickAccum -= 1.0;
+      this.turn++;
+      this.cityMinutes += 1;
+      this.onPlayerTurnEnd();
+      // Tick enemy DoTs & shield regen
+      for (const en of sec.enemies.slice()) {
+        if (en.hp <= 0) continue;
+        if (en.statuses?.bleed > 0) {
+          en.statuses.bleed--;
+          this.applyDirectDamage(en, 3, 'monomolecular', 'Bleed');
+        }
+        if (en.hp > 0 && en.statuses?.burn > 0) {
+          en.statuses.burn--;
+          this.applyDirectDamage(en, 4, 'thermal', 'Burn');
+        }
+        if (en.hp > 0 && en.statuses?.empStun > 0) {
+          en.statuses.empStun--;
+        }
+        if (en.hp > 0 && en.maxShield > 0) {
+          if (en.shieldDelay > 0) en.shieldDelay--;
+          else if (en.shield < en.maxShield) en.shield = Math.min(en.maxShield, en.shield + 3);
+        }
+      }
+      sec.enemies = sec.enemies.filter((e) => e.hp > 0);
+      ticked = true;
+    }
+
+    return ticked || this.events.length > 0;
+  }
+
   // === SAVE / LOAD ===
 
   serialize() {
@@ -2860,11 +4731,14 @@ export class Game {
       };
     }
     return JSON.stringify({
-      version: 1,
+      version: 2,
       seed: this.seed,
       mode: this.mode,
       turn: this.turn,
       worldTime: this.worldTime,
+      cityMinutes: this.cityMinutes,
+      activeNpcId: this.activeNpcId,
+      activeVendorId: this.activeVendorId,
       gameOver: this.gameOver,
       victory: this.victory,
       currentWx: this.currentWx,
@@ -2875,6 +4749,7 @@ export class Game {
       player: this.player,
       settings: this.settings,
       contracts: this.contracts,
+      vendorStocks: this.vendorStocks,
       shopStock: this.shopStock,
       ripperStock: this.ripperStock,
       log: this.log.slice(-60),
@@ -2890,6 +4765,9 @@ export class Game {
     g.mode = data.mode || 'roleplay';
     g.turn = data.turn || 0;
     g.worldTime = data.worldTime || 0;
+    g.cityMinutes = data.cityMinutes ?? 9 * 60;
+    g.activeNpcId = data.activeNpcId || null;
+    g.activeVendorId = data.activeVendorId || null;
     g.gameOver = !!data.gameOver;
     g.victory = !!data.victory;
     g.currentWx = data.currentWx;
@@ -2900,18 +4778,31 @@ export class Game {
     g.player = data.player;
     g.settings = data.settings || { autoPickup: 'consumables' };
     g.contracts = data.contracts || [];
-    g.shopStock = data.shopStock || [];
-    g.ripperStock = data.ripperStock || [];
+    g.vendorStocks = data.vendorStocks || g.generateAllVendorStocks(g.player?.level || 1);
+    g.shopStock = data.shopStock || g.vendorStocks.kestrel_arms || [];
+    g.ripperStock = data.ripperStock || g.generateRipperStock();
     g.log = data.log || [];
     g.events = [];
     g.afterimages = [];
+    g.rtBullets = [];
+    g.rtTickAccum = 0;
+    g.rtTime = 0;
     g.sectors = {};
 
     for (const [k, s] of Object.entries(data.sectors)) {
       const restoredEnemies = (s.enemies || []).map((e) => ({
         ...e,
+        fx: Number.isFinite(e.fx) ? e.fx : e.x + 0.5,
+        fy: Number.isFinite(e.fy) ? e.fy : e.y + 0.5,
+        rtAttackCd: e.rtAttackCd ?? 0.5,
+        rtTelegraph: 0,
         getAV() { return Math.max(0, this.baseAV - (this.armorShredded || 0)); },
         getDV() { return this.statuses?.empStun > 0 ? Math.max(2, this.baseDV - 5) : this.baseDV; },
+      }));
+      const restoredNpcs = (s.npcs || []).map((n) => ({
+        ...n,
+        fx: Number.isFinite(n.fx) ? n.fx : n.x + 0.5,
+        fy: Number.isFinite(n.fy) ? n.fy : n.y + 0.5,
       }));
       g.sectors[k] = {
         ...s,
@@ -2920,8 +4811,23 @@ export class Game {
         visible: new Uint8Array(s.visible),
         fireTurns: new Uint8Array(s.fireTurns),
         enemies: restoredEnemies,
+        npcs: restoredNpcs,
       };
     }
+
+    if (!g.player.statuses) g.player.statuses = {};
+    if (!g.player.cooldowns) g.player.cooldowns = {};
+    if (!Number.isFinite(g.player.x)) g.player.x = 27;
+    if (!Number.isFinite(g.player.y)) g.player.y = 18;
+    if (!Number.isFinite(g.player.fx)) g.player.fx = g.player.x + 0.5;
+    if (!Number.isFinite(g.player.fy)) g.player.fy = g.player.y + 0.5;
+    g.player.rtFireCd = 0;
+    g.player.rtMeleeCd = 0;
+    g.player.rtDashCd = 0;
+    g.player.rtDashTimer = 0;
+    g.player.rtInvuln = 0;
+    g.player.rtBurstQueue = [];
+    g.activeNpcLocal = null;
 
     g.attachPlayerMethods(g.player);
     g.ensureInventoryGridSlots(g.player);

@@ -227,13 +227,45 @@ function createWindow() {
     return { action: 'deny' };
   });
 
-  mainWindow.once('ready-to-show', () => {
+  let shown = false;
+  const showMainWindow = () => {
+    if (shown || !mainWindow || mainWindow.isDestroyed()) return;
+    shown = true;
     if (winState.maximized) mainWindow.maximize();
     mainWindow.show();
+  };
+
+  // Fallback timer so a delayed ready-to-show can never leave an invisible hung lock process
+  const showFallbackTimer = setTimeout(showMainWindow, 2500);
+
+  mainWindow.once('ready-to-show', () => {
+    clearTimeout(showFallbackTimer);
+    showMainWindow();
   });
 
-  mainWindow.on('close', () => saveWindowState(mainWindow));
+  mainWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+    console.error(`[CHROME // SPRAWL] Failed to load ${validatedURL}: (${errorCode}) ${errorDescription}`);
+    showMainWindow();
+  });
+
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    console.error(`[CHROME // SPRAWL] Renderer process gone:`, details);
+    if (mainWindow && !mainWindow.isDestroyed() && details.reason !== 'clean-exit') {
+      mainWindow.loadURL(`${SCHEME}://${HOST}/index.html`);
+    }
+  });
+
+  mainWindow.on('unresponsive', () => {
+    console.error('[CHROME // SPRAWL] Window became unresponsive — attempting recovery...');
+    showMainWindow();
+  });
+
+  mainWindow.on('close', () => {
+    clearTimeout(showFallbackTimer);
+    saveWindowState(mainWindow);
+  });
   mainWindow.on('closed', () => {
+    clearTimeout(showFallbackTimer);
     mainWindow = null;
   });
 
@@ -282,6 +314,20 @@ function registerIPC() {
     }
   });
 
+  ipcMain.on('desktop:saveGameAsync', (_event, jsonStr) => {
+    try {
+      if (typeof jsonStr !== 'string' || jsonStr.length > 10 * 1024 * 1024) return;
+      const target = getSaveFilePath();
+      const tmpPath = `${target}.tmp`;
+      fs.promises.mkdir(path.dirname(target), { recursive: true })
+        .then(() => fs.promises.writeFile(tmpPath, jsonStr, 'utf8'))
+        .then(() => fs.promises.rename(tmpPath, target))
+        .catch(() => {});
+    } catch {
+      // non-fatal
+    }
+  });
+
   ipcMain.on('desktop:loadPrefs', (event) => {
     try {
       const p = getPrefsFilePath();
@@ -301,6 +347,20 @@ function registerIPC() {
       event.returnValue = true;
     } catch {
       event.returnValue = false;
+    }
+  });
+
+  ipcMain.on('desktop:savePrefsAsync', (_event, jsonStr) => {
+    try {
+      if (typeof jsonStr !== 'string' || jsonStr.length > 256 * 1024) return;
+      const target = getPrefsFilePath();
+      const tmpPath = `${target}.tmp`;
+      fs.promises.mkdir(path.dirname(target), { recursive: true })
+        .then(() => fs.promises.writeFile(tmpPath, jsonStr, 'utf8'))
+        .then(() => fs.promises.rename(tmpPath, target))
+        .catch(() => {});
+    } catch {
+      // non-fatal
     }
   });
 
@@ -325,11 +385,21 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (mainWindow) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.focus();
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      createWindow();
+      return;
     }
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    if (!mainWindow.isVisible()) mainWindow.show();
+    mainWindow.focus();
   });
+
+  const cleanShutdown = () => {
+    if (mainWindow && !mainWindow.isDestroyed()) saveWindowState(mainWindow);
+    app.quit();
+  };
+  process.on('SIGINT', cleanShutdown);
+  process.on('SIGTERM', cleanShutdown);
 
   app.whenReady().then(() => {
     app.setName('CHROME // SPRAWL');

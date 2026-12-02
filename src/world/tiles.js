@@ -26,6 +26,8 @@ export const TILES = {
   TERMINAL_HACKED: 22,
   CHEST_OPEN: 23,
   RUBBLE: 24,
+  STREET_GATE: 25,   // Seamless N/S/E/W city district crosswalk border
+  NOODLE_BAR: 26,    // Neon Noodle Bar counter
 };
 
 export const TILE_INFO = {
@@ -40,19 +42,21 @@ export const TILE_INFO = {
   [TILES.ACID]: { name: 'Corrosive Acid Leak', walkable: true, opaque: false, cost: 4.5, hazard: 'acid' },
   [TILES.FIRE]: { name: 'Burning Plasma Fire', walkable: true, opaque: false, cost: 5.0, hazard: 'fire' },
   [TILES.LASER_GATE]: { name: 'Security Laser Grid', walkable: true, opaque: false, cost: 5.5, hazard: 'laser' },
-  [TILES.STAIRS_DOWN]: { name: 'Elevator / Sub-Level Down (>)', walkable: true, opaque: false, cost: 1.0, interact: 'down' },
-  [TILES.STAIRS_UP]: { name: 'Elevator / Surface Up (<)', walkable: true, opaque: false, cost: 1.0, interact: 'up' },
-  [TILES.TRANSIT_PAD]: { name: 'Sprawl Mag-Transit Pad (M)', walkable: true, opaque: false, cost: 1.0, interact: 'worldmap' },
+  [TILES.STAIRS_DOWN]: { name: 'City Lift — Descend Layer (>)', walkable: true, opaque: false, cost: 1.0, interact: 'down' },
+  [TILES.STAIRS_UP]: { name: 'City Lift — Ascend Layer (<)', walkable: true, opaque: false, cost: 1.0, interact: 'up' },
+  [TILES.TRANSIT_PAD]: { name: 'Street Mag-Signage (M)', walkable: true, opaque: false, cost: 1.0, interact: 'worldmap' },
+  [TILES.STREET_GATE]: { name: 'City Crosswalk — Adjacent District', walkable: true, opaque: false, cost: 1.0, interact: 'gate' },
+  [TILES.NOODLE_BAR]: { name: 'Neon Noodle Bar Counter', walkable: false, opaque: false, interact: 'noodle' },
   [TILES.TERMINAL]: { name: 'Encrypted Data Terminal (E)', walkable: false, opaque: false, interact: 'terminal' },
   [TILES.TERMINAL_HACKED]: { name: 'Breached Terminal', walkable: false, opaque: false },
   [TILES.BARREL_FUEL]: { name: 'Volatile Fuel Canister', walkable: false, opaque: false, destructible: true, explosive: 'fuel', hp: 6 },
   [TILES.BARREL_CRYO]: { name: 'Pressurized Cryo Tank', walkable: false, opaque: false, destructible: true, explosive: 'cryo', hp: 6 },
   [TILES.CHEST]: { name: 'Cyber-Loot Stash (E)', walkable: false, opaque: false, interact: 'chest' },
   [TILES.CHEST_OPEN]: { name: 'Looted Stash', walkable: true, opaque: false, cost: 1.0 },
-  [TILES.RIPPER_CHAIR]: { name: 'Doc Vex Ripperdoc Chair (E)', walkable: false, opaque: false, interact: 'ripperdoc' },
-  [TILES.SHOP_KIOSK]: { name: 'Kestrel Black-Market Terminal (E)', walkable: false, opaque: false, interact: 'shop' },
-  [TILES.FIXER_TERM]: { name: 'Fixer Nyx Contract Board (E)', walkable: false, opaque: false, interact: 'contracts' },
-  [TILES.TINKER_BENCH]: { name: 'Cyber-Tinkering Workbench (E)', walkable: false, opaque: false, interact: 'tinker' },
+  [TILES.RIPPER_CHAIR]: { name: 'Ripperdoc Surgical Chair (E)', walkable: false, opaque: false, interact: 'ripperdoc' },
+  [TILES.SHOP_KIOSK]: { name: 'Arms Dealer & Contraband Fence (E)', walkable: false, opaque: false, interact: 'shop' },
+  [TILES.FIXER_TERM]: { name: 'Fixer Mission & Bounty Board (E)', walkable: false, opaque: false, interact: 'contracts' },
+  [TILES.TINKER_BENCH]: { name: 'Gunsmith & Weapon Mod Counter (E)', walkable: false, opaque: false, interact: 'shop' },
   [TILES.RUBBLE]: { name: 'Shattered Debris', walkable: true, opaque: false, cost: 1.2 },
 };
 

@@ -13,15 +13,15 @@
       <div class="brand-group">
         <span class="brand-title">CHROME<span class="brand-sep">//</span>SPRAWL</span>
         <span id="sector-badge" class="sector-pill">RUST MARKET</span>
+        <span id="city-clock" class="city-clock-pill" title="24-Hour Sprawl Clock — Vendors open & close on real schedules">DAY 1 • 09:00</span>
       </div>
 
       <nav class="primary-nav">
-        <button class="nav-btn" data-modal="inventory"><kbd>I</kbd> Gear</button>
+        <button class="nav-btn" data-modal="inventory"><kbd>I</kbd> Gear & Mods</button>
         <button class="nav-btn accent-cyan" data-modal="cybernetics"><kbd>C</kbd> Chrome</button>
-        <button class="nav-btn" data-modal="tinker"><kbd>T</kbd> Tinker</button>
         <button class="nav-btn" data-modal="skills"><kbd>P</kbd> Skills <span id="lvl-ping" class="notif-dot hidden">!</span></button>
-        <button class="nav-btn accent-pink" data-modal="worldmap"><kbd>M</kbd> World Map</button>
-        <button class="nav-btn" data-modal="contracts"><kbd>J</kbd> Contracts <span id="contract-ping" class="notif-dot hidden">!</span></button>
+        <button class="nav-btn accent-pink" data-modal="worldmap"><kbd>M</kbd> City Map</button>
+        <button class="nav-btn" data-modal="contracts"><kbd>J</kbd> Missions <span id="contract-ping" class="notif-dot hidden">!</span></button>
       </nav>
 
       <div class="util-nav">
@@ -46,15 +46,6 @@
             <button class="map-ctrl-btn" id="btn-zoom-out" title="Zoom Out (-)">−</button>
             <button class="map-ctrl-btn" id="btn-zoom-in" title="Zoom In (+)">+</button>
           </div>
-          <div id="controls-hint" class="controls-hint">
-            <span><kbd>WASD</kbd> / Click Move</span>
-            <span><kbd>F</kbd> Fire</span>
-            <span><kbd>1-6</kbd> Chrome</span>
-            <span><kbd>V</kbd> Quick-Heal</span>
-            <span><kbd>E</kbd> Interact</span>
-            <span><kbd>R</kbd> Rest</span>
-            <span><kbd>O</kbd> Explore</span>
-          </div>
         </div>
 
         <div id="action-dock">
@@ -64,20 +55,20 @@
       </section>
 
       <aside id="right-panel" class="side-panel">
-        <div class="panel-card" id="inspector-card">
-          <div class="card-header">
+        <div class="hud-sec" id="inspector-card">
+          <div class="sec-head">
             <span>OPTIC SCANNER</span>
-            <span class="card-sub">Hover tile / enemy</span>
+            <span class="sec-sub">HOVER TILE</span>
           </div>
           <div id="inspector-body" class="inspector-body">
-            Hover over any enemy, terminal, chest, or tile to inspect stats and tactical weaknesses.
+            Hover any tile, unit, or NPC to scan.
           </div>
         </div>
 
-        <div class="panel-card log-card">
-          <div class="card-header">
+        <div class="hud-sec log-card">
+          <div class="sec-head">
             <span>TACTICAL FEED</span>
-            <span id="turn-counter" class="card-sub mono">Turn 0</span>
+            <span id="turn-counter" class="sec-sub mono">T0</span>
           </div>
           <div id="combat-log"></div>
         </div>

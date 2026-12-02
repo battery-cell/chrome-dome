@@ -30,6 +30,12 @@ class GameController {
     this.targeting = null; // { id, mode, range, aoeRadius, color, label, grenadeUid }
     this.autoExploreTimer = null;
     this.hoverTile = null;
+    this.keys = new Set();
+    this.mouseLeftDown = false;
+    this.mouseRightDown = false;
+    this.mouseClientX = null;
+    this.mouseClientY = null;
+    this.hudSyncAccum = 0;
     this.lastTime = performance.now();
 
     this.bindUI();
@@ -133,11 +139,13 @@ class GameController {
     }
   }
 
-  saveGame(silent = false) {
+  saveGame(silent = false, asyncSave = false) {
     if (!this.game) return;
     try {
       const data = this.game.serialize();
-      if (this.desktop?.saveGame) {
+      if (asyncSave && this.desktop?.saveGameAsync) {
+        this.desktop.saveGameAsync(data);
+      } else if (this.desktop?.saveGame) {
         this.desktop.saveGame(data);
       } else {
         localStorage.setItem(SAVE_KEY, data);
@@ -192,7 +200,7 @@ class GameController {
       }
     }
     if (shouldAutosave && !this.game.gameOver) {
-      this.saveGame(true);
+      this.saveGame(true, true);
     }
     if (this.game.gameOver && !this.modals.isOpen()) {
       this.modals.open('gameover');
@@ -349,8 +357,19 @@ class GameController {
   triggerHotbarAction(action) {
     if (!this.game) return;
     this.stopAutoExplore();
-    if (action === 'fire') this.beginFireTarget();
-    else if (action === 'interact') {
+    if (action === 'fire') {
+      const aim = this.renderer.aimWorld || { x: this.game.player.fx + 2, y: this.game.player.fy };
+      this.game.fireRealtimeAt(aim.x, aim.y);
+      this.refreshUI();
+    } else if (action === 'slash') {
+      const aim = this.renderer.aimWorld || { x: this.game.player.fx + 2, y: this.game.player.fy };
+      this.game.slashRealtimeAt(aim.x, aim.y);
+      this.refreshUI();
+    } else if (action === 'dash') {
+      const { moveX, moveY } = this.getHeldMoveVec();
+      this.game.triggerDash(moveX, moveY);
+      this.refreshUI();
+    } else if (action === 'interact') {
       this.game.interactNearby();
       this.refreshUI();
     } else if (action === 'pickup') {
@@ -411,7 +430,32 @@ class GameController {
     }, { passive: false });
   }
 
+  clearHeldInput() {
+    this.keys.clear();
+    this.mouseLeftDown = false;
+    this.mouseRightDown = false;
+  }
+
+  getHeldMoveVec() {
+    let mx = 0;
+    let my = 0;
+    if (this.keys.has('w') || this.keys.has('arrowup')) my -= 1;
+    if (this.keys.has('s') || this.keys.has('arrowdown')) my += 1;
+    if (this.keys.has('a') || this.keys.has('arrowleft')) mx -= 1;
+    if (this.keys.has('d') || this.keys.has('arrowright')) mx += 1;
+    return { moveX: mx, moveY: my };
+  }
+
   bindInput() {
+    window.addEventListener('blur', () => this.clearHeldInput());
+    window.addEventListener('mouseup', (e) => {
+      if (e.button === 0) this.mouseLeftDown = false;
+      if (e.button === 2) this.mouseRightDown = false;
+    });
+    window.addEventListener('keyup', (e) => {
+      this.keys.delete(e.key.toLowerCase());
+    });
+
     window.addEventListener('keydown', (e) => {
       if (e.target.tagName === 'INPUT') return;
 
@@ -443,9 +487,18 @@ class GameController {
       // Modal hotkeys
       const k = e.key.toLowerCase();
       if (this.modals.isOpen()) {
+        if (k === 'r' && this.modals.current === 'inventory') {
+          e.preventDefault();
+          if (this.modals.dragPayload?.item) {
+            this.modals.dragPayload.rotated = !this.modals.dragPayload.rotated;
+          } else if (this.modals.selectedInvRef?.source === 'inv') {
+            this.game.rotateInventoryItem(this.modals.selectedInvRef.uid);
+            this.modals.renderInventory();
+          }
+          return;
+        }
         if ((k === 'i' && this.modals.current === 'inventory') ||
             (k === 'c' && (this.modals.current === 'cybernetics' || this.modals.current === 'ripperdoc')) ||
-            (k === 't' && this.modals.current === 'tinker') ||
             (k === 'm' && this.modals.current === 'worldmap') ||
             (k === 'p' && this.modals.current === 'skills') ||
             (k === 'j' && this.modals.current === 'contracts')) {
@@ -454,98 +507,49 @@ class GameController {
         return;
       }
 
-      // Confirm targeting with Enter or F or cycle targets with Tab
-      if (this.targeting) {
-        if (e.key === 'Enter' || (k === 'f' && this.targeting.mode === 'fire')) {
-          e.preventDefault();
-          const tgt = this.hoverTile || this.game.getVisibleHostiles()[0];
-          if (tgt) this.confirmTarget(tgt.x, tgt.y);
-          return;
-        }
-        if (e.key === 'Tab') {
-          e.preventDefault();
-          const hostiles = this.game.getVisibleHostiles();
-          if (hostiles.length > 0) {
-            const curIdx = hostiles.findIndex((h) => this.hoverTile && h.x === this.hoverTile.x && h.y === this.hoverTile.y);
-            const next = hostiles[(curIdx + 1) % hostiles.length];
-            this.hoverTile = { x: next.x, y: next.y };
-            this.renderer.hoverTile = this.hoverTile;
-            renderInspector(this.game, this.hoverTile);
-          }
-          return;
-        }
-      } else if (e.key === 'Tab') {
-        // Outside targeting: Tab snaps focus/targeting to nearest visible hostile!
+      // Real-time WASD / Arrow movement tracking
+      if (['w', 'a', 's', 'd', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k)) {
         e.preventDefault();
-        const hostiles = this.game.getVisibleHostiles();
-        if (hostiles.length > 0) {
-          this.hoverTile = { x: hostiles[0].x, y: hostiles[0].y };
-          this.renderer.hoverTile = this.hoverTile;
-          renderInspector(this.game, this.hoverTile);
-          if (this.game.player.equipment.ranged) this.beginFireTarget();
-        }
+        this.stopAutoExplore();
+        this.keys.add(k);
         return;
       }
 
-      this.stopAutoExplore();
-
-      // Numpad movement (only when pressed on Numpad, so top-row 1-6 ALWAYS fire cybernetics!)
-      const isNumpad = e.location === 3;
-      const numpadMap = {
-        '8': [0, -1], '2': [0, 1], '4': [-1, 0], '6': [1, 0],
-        '7': [-1, -1], '9': [1, -1], '1': [-1, 1], '3': [1, 1],
-      };
-      if (isNumpad && numpadMap[e.key]) {
+      // SPACE / SHIFT: Instant Real-Time Dodge-Dash!
+      if (e.key === ' ' || e.key === 'Shift') {
         e.preventDefault();
-        const [dx, dy] = numpadMap[e.key];
-        this.game.moveOrAct(dx, dy);
-        this.refreshUI();
-        return;
-      }
-      if (isNumpad && e.key === '5') {
-        e.preventDefault();
-        this.game.waitTurn();
-        this.refreshUI();
+        const { moveX, moveY } = this.getHeldMoveVec();
+        this.game.triggerDash(moveX, moveY);
         return;
       }
 
-      // Number keys 1-6 (Top Row) for cybernetic abilities
-      if (!isNumpad && /^[1-6]$/.test(e.key)) {
+      // Confirm targeting with Enter
+      if (this.targeting && e.key === 'Enter') {
+        e.preventDefault();
+        const tgt = this.hoverTile || this.game.getVisibleHostiles()[0];
+        if (tgt) this.confirmTarget(tgt.x, tgt.y);
+        return;
+      }
+
+      // Number keys 1-6 (Top Row) for instant real-time cybernetic abilities
+      if (/^[1-6]$/.test(e.key)) {
         const idx = parseInt(e.key, 10) - 1;
         const abs = this.game.getPlayerAbilities();
         if (abs[idx]) this.triggerAbility(abs[idx].id);
         return;
       }
 
-      // Movement (Arrows, WASD, Q/Y/U/Z/X/B/N diagonals, Vim H/K/L)
-      const moveMap = {
-        arrowup: [0, -1], w: [0, -1], k: [0, -1],
-        arrowdown: [0, 1], s: [0, 1],
-        arrowleft: [-1, 0], a: [-1, 0], h: [-1, 0],
-        arrowright: [1, 0], d: [1, 0], l: [1, 0],
-        q: [-1, -1], y: [-1, -1],
-        u: [1, -1],
-        z: [-1, 1], b: [-1, 1],
-        x: [1, 1], n: [1, 1],
-      };
-
-      if (moveMap[k]) {
+      // Q or F: Instant Directional Melee Slash / Pistol-Slinger Breach Kick toward cursor!
+      if (k === 'q' || k === 'f') {
         e.preventDefault();
-        const [dx, dy] = moveMap[k];
-        this.game.moveOrAct(dx, dy);
-        this.refreshUI();
+        const aim = this.mouseClientX !== null
+          ? this.renderer.screenToWorld(this.mouseClientX, this.mouseClientY)
+          : { x: this.game.player.fx + Math.cos(this.game.player.aimAngle || 0) * 2, y: this.game.player.fy + Math.sin(this.game.player.aimAngle || 0) * 2 };
+        this.game.slashRealtimeAt(aim.x, aim.y);
         return;
       }
 
-      // Wait
-      if (e.key === ' ' || e.key === '.') {
-        e.preventDefault();
-        this.game.waitTurn();
-        this.refreshUI();
-        return;
-      }
-
-      // Stairs
+      // Stairs / Elevators
       if (e.key === '>') {
         this.game.useStairs('down');
         this.refreshUI();
@@ -558,28 +562,29 @@ class GameController {
       }
 
       switch (k) {
-        case 'f': this.beginFireTarget(); break;
         case 'v': this.game.quickHeal(); this.refreshUI(); break;
         case 'e': this.game.interactNearby(); this.refreshUI(); break;
         case 'g': this.game.pickupItems(); this.refreshUI(); break;
         case 'r': this.game.restHeal(); this.refreshUI(); break;
-        case 'o': this.startAutoExplore(); break;
-        case 'i': this.modals.open('inventory'); break;
-        case 'c': this.modals.open('cybernetics'); break;
-        case 't': this.modals.open('tinker'); break;
-        case 'm': this.modals.open('worldmap'); break;
-        case 'p': this.modals.open('skills'); break;
-        case 'j': this.modals.open('contracts'); break;
-        case '?': this.modals.open('help'); break;
+        case 'i': this.clearHeldInput(); this.modals.open('inventory'); break;
+        case 'c': this.clearHeldInput(); this.modals.open('cybernetics'); break;
+        case 'm': this.clearHeldInput(); this.modals.open('worldmap'); break;
+        case 'p': this.clearHeldInput(); this.modals.open('skills'); break;
+        case 'j': this.clearHeldInput(); this.modals.open('contracts'); break;
+        case '?': this.clearHeldInput(); this.modals.open('help'); break;
         case '+': case '=': this.prefs.zoom = this.renderer.adjustZoom(4); this.savePrefs(); break;
         case '-': this.prefs.zoom = this.renderer.adjustZoom(-4); this.savePrefs(); break;
       }
     });
 
-    // Mouse hover + click-to-move / click-to-target
+    // Real-Time Mouse Aim Tracking
     this.canvas.addEventListener('mousemove', (e) => {
       if (!this.game) return;
-      const tile = this.renderer.screenToTile(e.clientX, e.clientY);
+      this.mouseClientX = e.clientX;
+      this.mouseClientY = e.clientY;
+      const world = this.renderer.screenToWorld(e.clientX, e.clientY);
+      this.renderer.aimWorld = world;
+      const tile = { x: Math.floor(world.x), y: Math.floor(world.y) };
       if (!this.hoverTile || this.hoverTile.x !== tile.x || this.hoverTile.y !== tile.y) {
         this.hoverTile = tile;
         this.renderer.hoverTile = tile;
@@ -589,82 +594,120 @@ class GameController {
 
     this.canvas.addEventListener('contextmenu', (e) => {
       e.preventDefault();
-      if (this.targeting) this.cancelTargeting();
     });
 
-    this.canvas.addEventListener('click', (e) => {
+    // Left-Click = Real-Time Shoot (or Talk to NPC / Interact on Street Floor), Right-Click = Slash / Breach Kick!
+    this.canvas.addEventListener('mousedown', (e) => {
       if (!this.game || this.modals.isOpen()) return;
-      const tile = this.renderer.screenToTile(e.clientX, e.clientY);
+      this.mouseClientX = e.clientX;
+      this.mouseClientY = e.clientY;
+      const world = this.renderer.screenToWorld(e.clientX, e.clientY);
+      this.renderer.aimWorld = world;
+      const tile = { x: Math.floor(world.x), y: Math.floor(world.y) };
       const sec = this.game.currentSector;
       if (tile.x < 0 || tile.x >= sec.width || tile.y < 0 || tile.y >= sec.height) return;
+
+      if (e.button === 2) {
+        if (this.targeting) {
+          this.cancelTargeting();
+          return;
+        }
+        this.mouseRightDown = true;
+        this.game.slashRealtimeAt(world.x, world.y);
+        return;
+      }
+
+      if (e.button !== 0) return;
 
       if (this.targeting) {
         this.confirmTarget(tile.x, tile.y);
         return;
       }
 
-      this.stopAutoExplore();
+      // Clicking an NPC within talking distance opens conversation immediately!
       const p = this.game.player;
-      const dx = tile.x - p.x;
-      const dy = tile.y - p.y;
-
-      // Click self to wait or interact underfoot
-      if (dx === 0 && dy === 0) {
-        this.game.interactNearby();
+      const clickedNpc = sec.npcs?.find((n) => Math.hypot((n.fx ?? n.x + 0.5) - world.x, (n.fy ?? n.y + 0.5) - world.y) <= 1.0);
+      if (clickedNpc && Math.hypot((clickedNpc.fx ?? clickedNpc.x + 0.5) - p.fx, (clickedNpc.fy ?? clickedNpc.y + 0.5) - p.fy) <= 4.5) {
+        this.clearHeldInput();
+        this.game.talkToNpc(clickedNpc);
         this.refreshUI();
         return;
       }
 
-      // Adjacent click -> direct move/bump/interact
-      if (Math.abs(dx) <= 1 && Math.abs(dy) <= 1) {
-        this.game.moveOrAct(dx, dy);
-        this.refreshUI();
-        return;
-      }
-
-      // Click visible hostile at range -> fire ranged if equipped, else step toward!
-      const clickedActor = this.game.getActorAt(tile.x, tile.y, sec);
-      if (clickedActor && clickedActor !== p && this.game.isHostileToPlayer(clickedActor) && p.equipment.ranged) {
-        this.game.fireRangedAt(tile.x, tile.y);
-        this.refreshUI();
-        return;
-      }
-
-      // Click distant tile -> A* step one tile toward destination (or quick multi-step if safe!)
-      const path = findPath(
-        p.x,
-        p.y,
-        tile.x,
-        tile.y,
-        sec.width,
-        sec.height,
-        (x, y) => {
-          const info = getTileInfo(sec.tiles[y * sec.width + x]);
-          if (!info.walkable) return Infinity;
-          if (this.game.getActorAt(x, y, sec)) return 10;
-          return info.cost || 1;
-        },
-        300
-      );
-      if (path && path.length > 0) {
-        const steps = this.game.hasVisibleHostiles() ? 1 : Math.min(path.length, 6);
-        for (let i = 0; i < steps; i++) {
-          const next = path[i];
-          if (!this.game.moveOrAct(next.x - p.x, next.y - p.y)) break;
-          if (this.game.hasVisibleHostiles()) break;
+      // On Safe Street Floors, clicking a nearby Lift / Station / Kiosk interacts cleanly
+      if (sec.safe) {
+        if (Math.hypot(tile.x + 0.5 - p.fx, tile.y + 0.5 - p.fy) <= 2.6) {
+          this.game.interactNearby();
+          this.refreshUI();
         }
-        this.refreshUI();
+        return;
       }
+
+      // Combat Tower Floor: Fire Equipped Gun in Real Time (Hold LMB for continuous fire!)
+      this.mouseLeftDown = true;
+      this.game.fireRealtimeAt(world.x, world.y);
     });
   }
 
   loop(now) {
-    const dt = Math.min(0.05, (now - this.lastTime) / 1000);
-    this.lastTime = now;
-    if (this.game) {
-      this.renderer.render(this.game, dt, now / 1000);
-    }
     requestAnimationFrame((t) => this.loop(t));
+    try {
+      const rawDt = (now - this.lastTime) / 1000;
+      const dt = Number.isFinite(rawDt) ? Math.max(0, Math.min(0.05, rawDt)) : 0.016;
+      this.lastTime = now;
+      if (this.game) {
+        if (!this.modals.isOpen() && !this.game.gameOver) {
+          const { moveX, moveY } = this.getHeldMoveVec();
+          const aim =
+            this.mouseClientX !== null
+              ? this.renderer.screenToWorld(this.mouseClientX, this.mouseClientY)
+              : { x: this.game.player.fx + Math.cos(this.game.player.aimAngle || 0) * 3, y: this.game.player.fy + Math.sin(this.game.player.aimAngle || 0) * 3 };
+          if (Number.isFinite(aim.x) && Number.isFinite(aim.y)) {
+            this.renderer.aimWorld = aim;
+          }
+
+          this.game.updateRealtime(dt, {
+            moveX,
+            moveY,
+            aimWorldX: aim.x,
+            aimWorldY: aim.y,
+            firing: this.mouseLeftDown && !this.targeting,
+            slashing: this.mouseRightDown && !this.targeting,
+          });
+
+          // Drain audio/VFX/modal events every frame for instant 60fps feedback!
+          const events = this.game.drainEvents();
+          if (events.length > 0) {
+            this.renderer.ingestEvents(events);
+            let shouldAutosave = false;
+            for (const ev of events) {
+              if (ev.type === 'openModal' && !this.modals.isOpen()) {
+                this.clearHeldInput();
+                this.modals.open(ev.modal);
+              } else if (ev.type === 'autosave') {
+                shouldAutosave = true;
+              }
+            }
+            if (shouldAutosave && !this.game.gameOver) this.saveGame(true, true);
+          }
+          if (this.game.gameOver && !this.modals.isOpen()) {
+            this.clearHeldInput();
+            this.modals.open('gameover');
+          }
+
+          // Smooth throttled HUD refresh (~6 Hz max so DOM never thrashes at 60 FPS!)
+          this.hudSyncAccum += dt;
+          if (this.hudSyncAccum >= 0.16) {
+            this.hudSyncAccum = 0;
+            renderHUD(this.game, this);
+            if (this.hoverTile) renderInspector(this.game, this.hoverTile);
+          }
+        }
+        this.renderer.render(this.game, dt, now / 1000);
+      }
+    } catch (err) {
+      console.error('[CHROME // SPRAWL] Real-time loop recovered from error:', err);
+    }
   }
 }
 

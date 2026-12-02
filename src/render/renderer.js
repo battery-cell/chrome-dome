@@ -2,7 +2,7 @@
 
 import { BIOMES } from '../data/world.js';
 import { TILES, getTileInfo } from '../world/tiles.js';
-import { drawTile, drawPlayerSprite, drawEnemySprite, drawFloorItem } from './sprites.js';
+import { drawTile, drawPlayerSprite, drawEnemySprite, drawNpcSprite, drawFloorItem } from './sprites.js';
 import { bresenhamLine } from '../engine/fov.js';
 import { findPath } from '../engine/pathfinding.js';
 
@@ -32,6 +32,7 @@ export class CanvasRenderer {
     this.floatTexts = [];
 
     this.hoverTile = null;
+    this.aimWorld = null;
     this.targeting = null;
     this.cachedPathKey = '';
     this.cachedPath = null;
@@ -95,11 +96,11 @@ export class CanvasRenderer {
     for (const ev of events) {
       switch (ev.type) {
         case 'sound':
-          if (this.audio) this.audio.play(ev.name);
+          if (this.audio) this.audio.play(ev.name, ev.delay || 0);
           break;
 
         case 'shake':
-          this.shake = Math.min(14, this.shake + (ev.amount || 5));
+          this.shake = Math.min(5.5, this.shake + (ev.amount || 2.2) * 0.72);
           break;
 
         case 'slide': {
@@ -168,7 +169,9 @@ export class CanvasRenderer {
             maxLife: 0.1,
           });
 
-          if (ev.fireMode === 'cone') {
+          if (ev.fireMode === 'rt_muzzle' || ev.fireMode === 'pierce_muzzle') {
+            break;
+          } else if (ev.fireMode === 'cone') {
             // Flechette shotgun fan of 7 rapid tracers!
             for (let p = -3; p <= 3; p++) {
               const a = angle + p * 0.14;
@@ -249,6 +252,11 @@ export class CanvasRenderer {
         case 'deathBurst': {
           this.spawnParticles(ev.x, ev.y, 22, ev.color || '#f43f5e', null, Math.PI * 2, 3.6);
           this.shockwaves.push({ x: ev.x, y: ev.y, radius: 0.8, color: ev.color || '#f43f5e', life: 0.24, maxLife: 0.24, fill: false });
+          break;
+        }
+
+        case 'impactBurst': {
+          this.spawnParticles(ev.x, ev.y, ev.count || 14, ev.color || '#cbd5e1', null, Math.PI * 2, ev.speed || 3.4);
           break;
         }
 
@@ -338,13 +346,22 @@ export class CanvasRenderer {
     return { ox, oy, flash, flashColor: anim.flashColor };
   }
 
-  screenToTile(clientX, clientY) {
+  screenToWorld(clientX, clientY) {
     const rect = this.canvas.getBoundingClientRect();
+    const ts = this.tileSize > 0 ? this.tileSize : DEFAULT_TILE_SIZE;
     const sx = clientX - rect.left;
     const sy = clientY - rect.top;
-    const wx = Math.floor((sx + this.camX) / this.tileSize);
-    const wy = Math.floor((sy + this.camY) / this.tileSize);
-    return { x: wx, y: wy };
+    const x = (sx + (Number.isFinite(this.camX) ? this.camX : 0)) / ts;
+    const y = (sy + (Number.isFinite(this.camY) ? this.camY : 0)) / ts;
+    return {
+      x: Number.isFinite(x) ? x : 0,
+      y: Number.isFinite(y) ? y : 0,
+    };
+  }
+
+  screenToTile(clientX, clientY) {
+    const w = this.screenToWorld(clientX, clientY);
+    return { x: Math.floor(w.x), y: Math.floor(w.y) };
   }
 
   drawCornerBracket(ctx, px, py, s, color, pad = 2, len = 8, width = 2.4) {
@@ -389,23 +406,28 @@ export class CanvasRenderer {
     const biome = BIOMES[sec.biomeId] || BIOMES.slums;
     const ts = this.tileSize;
 
-    const targetCamX = game.player.x * ts + ts / 2 - this.viewW / 2;
-    const targetCamY = game.player.y * ts + ts / 2 - this.viewH / 2;
+    const pfx = Number.isFinite(game.player.fx) ? game.player.fx : game.player.x + 0.5;
+    const pfy = Number.isFinite(game.player.fy) ? game.player.fy : game.player.y + 0.5;
+    // Slight subtle camera look-ahead toward mouse aim (Hotline Miami feel!)
+    const lookX = !sec.safe && this.aimWorld ? Math.max(-2.2, Math.min(2.2, (this.aimWorld.x - pfx) * 0.22)) : 0;
+    const lookY = !sec.safe && this.aimWorld ? Math.max(-1.6, Math.min(1.6, (this.aimWorld.y - pfy) * 0.22)) : 0;
+    const targetCamX = (pfx + lookX) * ts - this.viewW / 2;
+    const targetCamY = (pfy + lookY) * ts - this.viewH / 2;
     if (!this.camInit) {
       this.camX = targetCamX;
       this.camY = targetCamY;
       this.camInit = true;
     } else {
-      this.camX += (targetCamX - this.camX) * Math.min(1, dt * 14);
-      this.camY += (targetCamY - this.camY) * Math.min(1, dt * 14);
+      this.camX += (targetCamX - this.camX) * Math.min(1, dt * 12);
+      this.camY += (targetCamY - this.camY) * Math.min(1, dt * 12);
     }
 
     let shakeX = 0;
     let shakeY = 0;
-    if (this.shake > 0.2) {
-      shakeX = (Math.random() - 0.5) * this.shake * 2;
-      shakeY = (Math.random() - 0.5) * this.shake * 2;
-      this.shake *= Math.pow(0.05, dt);
+    if (this.shake > 0.12) {
+      shakeX = (Math.random() - 0.5) * this.shake * 1.45;
+      shakeY = (Math.random() - 0.5) * this.shake * 1.45;
+      this.shake *= Math.pow(0.004, dt);
     } else {
       this.shake = 0;
     }
@@ -449,53 +471,11 @@ export class CanvasRenderer {
           ctx.fillStyle = 'rgba(7, 11, 20, 0.56)';
           ctx.fillRect(px, py, ts, ts);
         } else {
-          if (t === TILES.TERMINAL) interactiveTags.push({ x, y, text: 'HACK', color: '#34d399' });
-          else if (t === TILES.CHEST) interactiveTags.push({ x, y, text: 'LOOT', color: '#fbbf24' });
-          else if (t === TILES.STAIRS_DOWN) interactiveTags.push({ x, y, text: 'DOWN', color: '#22d3ee' });
-          else if (t === TILES.STAIRS_UP) interactiveTags.push({ x, y, text: 'UP', color: '#34d399' });
+          if (t === TILES.TERMINAL) interactiveTags.push({ x, y, text: 'HACK [E]', color: '#34d399' });
+          else if (t === TILES.CHEST) interactiveTags.push({ x, y, text: 'LOOT [E]', color: '#fbbf24' });
+          else if (t === TILES.STAIRS_DOWN) interactiveTags.push({ x, y, text: sec.depth === 1 ? (sec.biomeId === 'hub' ? 'UNDERCITY [E]' : 'BREACH [E]') : 'ASCEND [E]', color: '#22d3ee' });
+          else if (t === TILES.STAIRS_UP) interactiveTags.push({ x, y, text: sec.depth === 2 ? 'STREET [E]' : 'DOWN [E]', color: '#34d399' });
           else if (t === TILES.TRANSIT_PAD && !sec.safe) interactiveTags.push({ x, y, text: 'MAP', color: '#22d3ee' });
-        }
-      }
-    }
-
-    // 2. Hover A* Movement Path Preview
-    if (!this.targeting && this.hoverTile) {
-      const hx = this.hoverTile.x;
-      const hy = this.hoverTile.y;
-      if (hx >= 0 && hx < sec.width && hy >= 0 && hy < sec.height && sec.explored[hy * sec.width + hx]) {
-        const pKey = `${sec.key}:${game.turn}:${game.player.x},${game.player.y}->${hx},${hy}`;
-        if (pKey !== this.cachedPathKey) {
-          this.cachedPathKey = pKey;
-          const info = getTileInfo(sec.tiles[hy * sec.width + hx]);
-          const dist = Math.hypot(hx - game.player.x, hy - game.player.y);
-          if (info.walkable && dist > 1.2 && dist <= 16) {
-            this.cachedPath = findPath(
-              game.player.x,
-              game.player.y,
-              hx,
-              hy,
-              sec.width,
-              sec.height,
-              (x, y) => {
-                if (!sec.explored[y * sec.width + x]) return Infinity;
-                const inf = getTileInfo(sec.tiles[y * sec.width + x]);
-                if (!inf.walkable) return Infinity;
-                if (game.getActorAt(x, y, sec)) return 10;
-                return inf.cost || 1;
-              },
-              140
-            );
-          } else {
-            this.cachedPath = null;
-          }
-        }
-        if (this.cachedPath && this.cachedPath.length > 0) {
-          ctx.fillStyle = 'rgba(34, 211, 238, 0.36)';
-          for (const step of this.cachedPath) {
-            ctx.beginPath();
-            ctx.arc(step.x * ts + ts / 2, step.y * ts + ts / 2, 3.2, 0, Math.PI * 2);
-            ctx.fill();
-          }
         }
       }
     }
@@ -554,19 +534,89 @@ export class CanvasRenderer {
       ctx.restore();
     }
 
-    // 8. Enemies & Allies (with Lunge, Recoil, Slide & Hit-Flash!)
+    // 8. Enemies & Allies (smooth continuous float coords + Lunge, Recoil, Slide & Hit-Flash!)
     for (const en of sec.enemies) {
       if (en.hp <= 0) continue;
       const idx = en.y * sec.width + en.x;
       const visible = sec.visible[idx] === 1 || en.isAlly || game.player.statuses.ping > 0;
       if (!visible) continue;
       const vOff = this.getActorVisualOffset(en.uid, ts);
-      drawEnemySprite(ctx, en, en.x * ts + vOff.ox, en.y * ts + vOff.oy, ts, timeSec, vOff.flash, vOff.flashColor);
+      const ex = (Number.isFinite(en.fx) ? en.fx - 0.5 : en.x) * ts + vOff.ox;
+      const ey = (Number.isFinite(en.fy) ? en.fy - 0.5 : en.y) * ts + vOff.oy;
+      drawEnemySprite(ctx, en, ex, ey, ts, timeSec, vOff.flash, vOff.flashColor);
     }
 
-    // 9. Player (with Lunge, Recoil, Jump-Arc & Hit-Flash!)
+    // 8b. Living Scheduled City NPCs (Vendors, Ripperdocs, Fixers, Citizens!)
+    if (sec.npcs && sec.npcs.length > 0) {
+      for (const npc of sec.npcs) {
+        const idx = npc.y * sec.width + npc.x;
+        const visible = sec.visible[idx] === 1 || sec.safe || game.player.statuses.ping > 0;
+        if (!visible) continue;
+        const vOff = this.getActorVisualOffset(npc.uid, ts);
+        const nx = (Number.isFinite(npc.fx) ? npc.fx - 0.5 : npc.x) * ts + vOff.ox;
+        const ny = (Number.isFinite(npc.fy) ? npc.fy - 0.5 : npc.y) * ts + vOff.oy;
+        drawNpcSprite(ctx, npc, nx, ny, ts, timeSec);
+      }
+    }
+
+    // 9. Player (smooth continuous float coords + Lunge, Recoil, Jump-Arc & Hit-Flash!)
     const pOff = this.getActorVisualOffset('player', ts);
-    drawPlayerSprite(ctx, game.player.x * ts + pOff.ox, game.player.y * ts + pOff.oy, ts, game, timeSec, pOff.flash);
+    const pDrawX = (pfx - 0.5) * ts + pOff.ox;
+    const pDrawY = (pfy - 0.5) * ts + pOff.oy;
+    drawPlayerSprite(ctx, pDrawX, pDrawY, ts, game, timeSec, pOff.flash);
+
+    // 9b. Live Real-Time Physical Projectiles (Player & Enemy Bullets!)
+    if (game.rtBullets && game.rtBullets.length > 0) {
+      for (const b of game.rtBullets) {
+        const bx = b.x * ts;
+        const by = b.y * ts;
+        const bpx = (b.px ?? b.x) * ts;
+        const bpy = (b.py ?? b.y) * ts;
+        ctx.save();
+        ctx.strokeStyle = b.color || '#fbbf24';
+        ctx.lineWidth = b.fromPlayer ? 4.2 : 3.8;
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(bpx, bpy);
+        ctx.lineTo(bx, by);
+        ctx.stroke();
+
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(bx, by, b.fromPlayer ? 2.8 : 3.2, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // 9c. Subtle Real-Time Tactical Aim Laser & Crosshair on Combat Floors!
+    if (!sec.safe && !this.targeting && this.aimWorld) {
+      const ax = this.aimWorld.x * ts;
+      const ay = this.aimWorld.y * ts;
+      const pCx = pfx * ts;
+      const pCy = pfy * ts;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(46, 230, 255, 0.22)';
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([5, 5]);
+      ctx.beginPath();
+      ctx.moveTo(pCx, pCy);
+      ctx.lineTo(ax, ay);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Crisp tactical crosshair reticle
+      ctx.strokeStyle = '#2ee6ff';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(ax, ay, 8, 0, Math.PI * 2);
+      ctx.moveTo(ax - 13, ay); ctx.lineTo(ax - 5, ay);
+      ctx.moveTo(ax + 5, ay); ctx.lineTo(ax + 13, ay);
+      ctx.moveTo(ax, ay - 13); ctx.lineTo(ax, ay - 5);
+      ctx.moveTo(ax, ay + 5); ctx.lineTo(ax, ay + 13);
+      ctx.stroke();
+      ctx.restore();
+    }
 
     // 10. Targeting Reticles & Hover Corner Brackets
     if (this.targeting) {
@@ -610,6 +660,15 @@ export class CanvasRenderer {
     // 11. Combat Animations: Muzzle Flashes, Projectiles, Beams, Crescent Slashes, Shockwaves, Pixel Particles, Floating Numbers!
     this.renderEffects(ctx, dt, ts);
     ctx.restore();
+
+    // Subtle Day/Night Atmospheric City Lighting on Street Level (Layer 1)
+    if (sec.depth === 1 && game.getCityTime) {
+      const { phase } = game.getCityTime();
+      if (phase?.tint && phase.tint !== 'rgba(0, 0, 0, 0)') {
+        ctx.fillStyle = phase.tint;
+        ctx.fillRect(0, 0, this.viewW, this.viewH);
+      }
+    }
 
     if (game.player.statuses.sandevistan > 0) {
       const grad = ctx.createRadialGradient(this.viewW / 2, this.viewH / 2, this.viewW * 0.3, this.viewW / 2, this.viewH / 2, this.viewW * 0.7);
@@ -899,6 +958,7 @@ export function renderMinimap(canvas, game) {
       const vis = sec.visible[idx] === 1;
       let col = null;
       if (t === TILES.STAIRS_DOWN || t === TILES.TRANSIT_PAD) col = '#22d3ee';
+      else if (t === TILES.STREET_GATE) col = '#fbbf24';
       else if (t === TILES.STAIRS_UP) col = '#34d399';
       else if (t === TILES.TERMINAL) col = '#4ade80';
       else if (t === TILES.CHEST) col = '#fbbf24';
@@ -906,12 +966,18 @@ export function renderMinimap(canvas, game) {
       else if (t === TILES.SHOP_KIOSK) col = '#fbbf24';
       else if (t === TILES.FIXER_TERM) col = '#f472b6';
       else if (t === TILES.TINKER_BENCH) col = '#34d399';
+      else if (t === TILES.NOODLE_BAR) col = '#fb923c';
       else if (!getTileInfo(t).walkable) col = vis ? '#475569' : '#253145';
       else col = vis ? '#1e293b' : '#121826';
 
       ctx.fillStyle = col;
       ctx.fillRect(Math.floor(x * cw), Math.floor(y * ch), Math.ceil(cw), Math.ceil(ch));
     }
+  }
+
+  for (const npc of sec.npcs || []) {
+    ctx.fillStyle = npc.color || '#22d3ee';
+    ctx.fillRect(Math.floor(npc.x * cw) - 1, Math.floor(npc.y * ch) - 1, Math.ceil(cw) + 2, Math.ceil(ch) + 2);
   }
 
   for (const en of sec.enemies) {

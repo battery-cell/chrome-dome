@@ -9,7 +9,9 @@ import {
   RANGED_TEMPLATES,
   ARMOR_TEMPLATES,
   CONSUMABLE_TEMPLATES,
+  WEAPON_MODS,
   createConsumable,
+  createWeaponModItem,
   generateEquipment,
 } from '../src/data/items.js';
 import { getItemSpriteKey } from '../src/render/itemSprites.js';
@@ -50,17 +52,21 @@ test('Qud exploding-die Penetration (PV vs AV) scales multi-penetration accurate
   assert.ok(lowSum / 200 < 0.6, `Expected glances against heavy AV, got ${lowSum / 200}`);
 });
 
-test('Overworld travel & multi-depth procedural dungeon + Boss spawns', () => {
+test('Overworld travel, Street Floor on Floor 1 with Vendors/Missions, and Tower Floor 2 Combat + Boss spawns', () => {
   const g = new Game({ archetypeId: 'samurai', seed: 101 });
   assert.equal(g.travelWorld(2, 1), true); // Chrome Bazaar Ruins (Boss district)
-  assert.equal(g.currentSector.safe, false);
-  assert.ok(g.currentSector.enemies.length > 0);
+  assert.equal(g.currentSector.safe, true, 'Floor 1 of every district is a safe Street Floor');
+  assert.ok(g.currentSector.npcs.some((n) => n.role === 'ripperdoc'), 'Street Floor has Ripperdoc');
+  assert.ok(g.currentSector.npcs.some((n) => n.role === 'gunrunner'), 'Street Floor has Arms Dealer');
+  assert.ok(g.currentSector.npcs.some((n) => n.role === 'fixer'), 'Street Floor has Mission Fixer');
 
-  // Descend directly to Depth 2 and verify Krom-Jaw boss exists
+  // Breach into Tower Floor 2 and verify gangoons + Krom-Jaw boss exist
   g.enterSector(2, 1, 2);
-  assert.ok(g.currentSector.enemies.some((e) => e.templateId === 'slum_boss'), 'Expected Krom-Jaw boss on Depth 2');
+  assert.equal(g.currentSector.safe, false, 'Tower Floor 2 is hostile combat');
+  assert.ok(g.currentSector.enemies.length > 0);
+  assert.ok(g.currentSector.enemies.some((e) => e.templateId === 'slum_boss'), 'Expected Krom-Jaw boss on Floor 2');
 
-  // Visit Apex Penthouse Depth 2 and verify Final Boss exists
+  // Visit Apex Penthouse Floor 2 and verify Final Boss exists
   g.enterSector(6, 2, 2);
   assert.ok(g.currentSector.enemies.some((e) => e.templateId === 'apex_archon'), 'Expected Apex Archon final boss');
 });
@@ -182,17 +188,20 @@ test('Cybernetics 11-14: Biomonitor Second Heart, Plasma Vent, Chrono-Tether Aut
   assert.equal(g.player.heat, 0, 'Thermal Purge vents all Heat');
 });
 
-test('Tinkering, Salvaging, Shop Trade, Explosive Barrels, Auto-Explore & Save/Load Round-Trip', () => {
+test('Attachable Weapon Mods, Missions/Selling Economy, Faction-Clash XP Fix, Armored Corp HQs & Save/Load', () => {
   const g = new Game({ archetypeId: 'rigger', seed: 555 });
-  const startBits = g.player.bits;
-  const junk = generateEquipment(g.rng, 2, 'melee', 'rare');
-  g.addItemToInventory(g.player, junk);
-  assert.equal(g.salvageItem(junk.uid), true);
-  assert.ok(g.player.bits > startBits, 'Salvaging grants Tinker Bits');
+  assert.ok(g.player.nextXp >= 300, 'Harder level progression (nextXp >= 300)');
+  assert.ok(g.player.eddies <= 100, 'Tighter starting Eddies');
 
-  const mainW = g.player.equipment.mainHand;
-  assert.equal(g.modItem(mainW.uid, 'mod_mono'), true, 'Weapon modding succeeds');
-  assert.ok(mainW.mods.includes('mod_mono'));
+  // Physical Weapon Mod attachment (Tinker Bits removed!)
+  const modItem = createWeaponModItem('mod_ap_sabot');
+  g.addItemToInventory(g.player, modItem);
+  const rangedW = g.player.equipment.ranged;
+  const prevPV = rangedW.pv;
+  assert.equal(g.attachModItem(modItem.uid, 'ranged'), true, 'Physical Weapon Mod attaches cleanly');
+  assert.ok(rangedW.mods.includes('mod_ap_sabot'));
+  assert.ok(rangedW.pv >= prevPV + 3, 'AP Sabot Core boosts PV');
+  assert.equal(g.player.inventory.some((i) => i.uid === modItem.uid), false, 'Mod item consumed on attach');
 
   // Consumables & License Credit Wedge
   const capBefore = g.getLicenseCap();
@@ -201,19 +210,35 @@ test('Tinkering, Salvaging, Shop Trade, Explosive Barrels, Auto-Explore & Save/L
   assert.equal(g.useConsumable(wedge.uid), true);
   assert.equal(g.getLicenseCap(), capBefore + 1);
 
-  // Travel to combat sector, run 15 auto-explore/combat turns
-  assert.equal(g.travelWorld(2, 1), true);
-  for (let i = 0; i < 15; i++) {
-    const step = g.autoExploreStep();
-    if (!step.moved) break;
-  }
+  // Random faction clash does NOT grant player XP or kills!
+  g.enterSector(2, 1, 2);
+  const xpBeforeClash = g.player.xp;
+  const killsBeforeClash = g.player.kills;
+  const eddiesBeforeClash = g.player.eddies;
+  const scavA = instantiateEnemy('scav_punk', g.player.x + 5, g.player.y, 2, g.rng);
+  const botB = instantiateEnemy('junk_drone', g.player.x + 6, g.player.y, 2, g.rng);
+  g.currentSector.enemies.push(scavA, botB);
+  g.applyDirectDamage(scavA, 999, 'thermal', 'Salvage Buzz-Drone', false);
+  assert.equal(g.player.xp, xpBeforeClash, 'Player gets ZERO XP when random NPCs fight and kill each other');
+  assert.equal(g.player.kills, killsBeforeClash, 'Player gets ZERO kill credit for faction clash');
+  assert.equal(g.player.eddies, eddiesBeforeClash, 'Killing enemies never drops direct Eddies');
+
+  // Player-credited kill grants XP but ZERO direct Eddies
+  g.applyDirectDamage(botB, 999, 'kinetic', 'Player', true);
+  assert.ok(g.player.xp > xpBeforeClash, 'Player-credited kill grants XP');
+  assert.equal(g.player.eddies, eddiesBeforeClash, 'Player earns Eddies via Missions or Selling, not direct kill cash');
+
+  // Corporate HQ (Foundry & Spire) enemies are heavily armored!
+  g.enterSector(4, 2, 2);
+  const hqEnemies = g.currentSector.enemies.filter((e) => e.faction === 'omnicorp');
+  assert.ok(hqEnemies.length > 0 && hqEnemies.every((e) => e.getAV() >= 8), 'Corporate HQ forces are heavily armored (AV >= 8)');
 
   // Explosive fuel barrel chain reaction
   const sec = g.currentSector;
   const bx = Math.min(sec.width - 3, g.player.x + 3);
   const by = g.player.y;
   sec.tiles[by * sec.width + bx] = TILES.BARREL_FUEL;
-  g.damageTile(bx, by, 10);
+  g.damageTile(bx, by, 10, true);
   assert.equal(sec.tiles[by * sec.width + bx], TILES.FIRE, 'Fuel barrel detonates into fire');
 
   // Rest & Patch out-of-combat healing test
@@ -229,7 +254,6 @@ test('Tinkering, Salvaging, Shop Trade, Explosive Barrels, Auto-Explore & Save/L
   const restored = Game.deserialize(saved);
   assert.equal(restored.seed, g.seed);
   assert.equal(restored.player.name, g.player.name);
-  assert.equal(restored.player.bits, g.player.bits);
   assert.equal(restored.getLicenseCap(), g.getLicenseCap());
   assert.equal(restored.currentSector.key, g.currentSector.key);
   assert.ok(restored.player.getAV() === g.player.getAV());
@@ -237,7 +261,7 @@ test('Tinkering, Salvaging, Shop Trade, Explosive Barrels, Auto-Explore & Save/L
 
 test('Enemy AI actively spots, pursues, shoots, and melee-attacks uncloaked player', () => {
   const g = new Game({ archetypeId: 'samurai', seed: 303 });
-  g.enterSector(2, 1, 1);
+  g.enterSector(2, 1, 2);
   const sec = g.currentSector;
   sec.enemies = [];
 
@@ -270,6 +294,10 @@ test('All items & cybernetics map to bespoke pixel sprites and dynamic chrome bo
   }
   for (const c of Object.values(CONSUMABLE_TEMPLATES)) {
     assert.equal(getItemSpriteKey(c), c.id, `Missing pixel sprite for consumable ${c.id}`);
+  }
+  for (const m of WEAPON_MODS) {
+    const mi = createWeaponModItem(m.id);
+    assert.equal(getItemSpriteKey(mi), m.id, `Missing pixel sprite for mod ${m.id}`);
   }
   for (const cyb of CYBERNETIC_LIST) {
     const it = createCyberneticItem(cyb.id);
@@ -336,7 +364,7 @@ test('Grid-based inventory cell moves, swaps, equipment drag-swaps & targeted ch
   assert.equal(restoredSpider.gridSlot, 18);
 });
 
-test('QOL: Auto-Sort, Bulk-Salvage Scrap, Quick-Heal & Configurable Auto-Pickup', () => {
+test('QOL: Auto-Pack, Selling Loot, Quick-Heal & Configurable Auto-Pickup', () => {
   const g = new Game({ archetypeId: 'samurai', seed: 606, autoPickup: 'consumables' });
   g.player.inventory = [];
   const scrap1 = generateEquipment(g.rng, 1, 'melee', 'common');
@@ -356,14 +384,10 @@ test('QOL: Auto-Sort, Bulk-Salvage Scrap, Quick-Heal & Configurable Auto-Pickup'
   assert.equal(cyb.gridSlot, 0, 'Cybernetic sorted to slot 0');
   assert.equal(med.gridSlot, 4, 'Consumable sorted to last slot');
 
-  // Bulk-Salvage only dismantles unmodded Common (Scrap) weapons/armor — never Rare, Cybernetics, or Consumables!
-  const beforeBits = g.player.bits;
-  const salvageRes = g.salvageJunkItems();
-  assert.equal(salvageRes.count, 2);
-  assert.ok(g.player.bits > beforeBits);
-  assert.ok(g.player.inventory.some((i) => i.uid === rareW.uid), 'Rare gear preserved');
-  assert.ok(g.player.inventory.some((i) => i.uid === cyb.uid), 'Cybernetic preserved');
-  assert.ok(g.player.inventory.some((i) => i.uid === med.uid), 'Consumable preserved');
+  // Selling gear earns Eddies cleanly
+  const beforeEds = g.player.eddies;
+  assert.equal(g.sellItem(scrap1.uid), true);
+  assert.ok(g.player.eddies > beforeEds, 'Selling gear earns Eddies');
 
   // Quick-Heal uses MaxDoc when injured
   g.player.hp = 10;
@@ -387,6 +411,88 @@ test('QOL: Auto-Sort, Bulk-Salvage Scrap, Quick-Heal & Configurable Auto-Pickup'
   g.settings.autoPickup = 'all';
   const restored = Game.deserialize(g.serialize());
   assert.equal(restored.settings.autoPickup, 'all');
+});
+
+test('Living Megacity: Seamless Street Gates, Multi-Layer Undercity, Scheduled NPCs, Specialized Vendors & Talk', () => {
+  const g = new Game({ archetypeId: 'samurai', seed: 707, startMinutes: 9 * 60 }); // 09:00 Morning
+  assert.equal(g.getCityTime().hour, 9);
+  assert.ok(g.currentSector.npcs.length >= 5, 'Rust Market Boulevard populated with scheduled NPCs');
+
+  // Verify Doc Vex is OPEN at 09:00, on lunch break at 13:00, and sleeping at 23:00!
+  const docVex = g.currentSector.npcs.find((n) => n.npcId === 'doc_vex');
+  assert.ok(docVex && docVex.openForBusiness === true, 'Doc Vex open at 09:00');
+  g.waitHours(4); // 13:00
+  assert.equal(g.getCityTime().hour, 13);
+  assert.equal(docVex.openForBusiness, false, 'Doc Vex on lunch break at Neon Noodle Bar at 13:00');
+  g.waitHours(10); // 23:00
+  assert.equal(g.getCityTime().hour, 23);
+  assert.equal(docVex.openForBusiness, false, 'Doc Vex sleeping at 23:00');
+
+  // Descend Central Street Lift from Rust Market (1,1 L1) -> Rust Undercity Night-Market (1,1 L2)!
+  g.player.x = g.currentSector.stairsDown.x;
+  g.player.y = g.currentSector.stairsDown.y;
+  assert.equal(g.useStairs('down'), true, 'Can descend street elevator into Layer 2 Undercity');
+  assert.equal(g.currentDepth, 2);
+  assert.equal(g.currentSector.safe, true, 'Undercity Night-Market is a safe subterranean layer');
+  const architect = g.currentSector.npcs.find((n) => n.npcId === 'doc_architect');
+  const nullPtr = g.currentSector.npcs.find((n) => n.npcId === 'null_pointer');
+  assert.ok(architect && architect.openForBusiness === true, 'The Architect is OPEN during Night Market (23:00)');
+  assert.ok(nullPtr && nullPtr.openForBusiness === true, 'Null-Pointer is OPEN during Night Market (23:00)');
+
+  // Verify specialized vendors carry DIFFERENT cybernetics and DIFFERENT guns!
+  const vexCyberIds = g.getVendorStock('doc_vex').map((i) => i.cyberId);
+  const koraCyberIds = g.getVendorStock('doc_kora').map((i) => i.cyberId);
+  const archCyberIds = g.getVendorStock('doc_architect').map((i) => i.cyberId);
+  assert.ok(vexCyberIds.includes('mantis_blades') && !vexCyberIds.includes('cyberdeck'));
+  assert.ok(koraCyberIds.includes('cyberdeck') && !koraCyberIds.includes('sandevistan'));
+  assert.ok(archCyberIds.includes('sandevistan') && archCyberIds.includes('chrono_tether'));
+
+  const kestrelGuns = g.getVendorStock('kestrel_arms').map((i) => i.id);
+  const sableGuns = g.getVendorStock('sable_ballistics').map((i) => i.id);
+  const nullGuns = g.getVendorStock('null_pointer').map((i) => i.id);
+  assert.ok(kestrelGuns.includes('street_pistol') && !kestrelGuns.includes('gauss_railgun'));
+  assert.ok(sableGuns.includes('smart_pistol') && sableGuns.includes('emp_carbine'));
+  assert.ok(nullGuns.includes('gauss_railgun') && nullGuns.includes('singularity_lance'));
+
+  // Talk to NPC opens dialogue modal & sets activeVendorId
+  g.drainEvents();
+  assert.equal(g.talkToNpc(architect), true);
+  assert.equal(g.activeNpcId, 'doc_architect');
+  assert.equal(g.activeVendorId, 'doc_architect');
+  assert.ok(g.drainEvents().some((e) => e.type === 'openModal' && e.modal === 'dialogue'));
+
+  // Ascend back to Street Level (L1) and seamlessly walk North through Street Gate into Neon Alley (1,0)!
+  g.player.x = 27;
+  g.player.y = 15; // STAIRS_UP
+  assert.equal(g.useStairs('up'), true);
+  assert.equal(g.currentDepth, 1);
+  g.player.x = 27;
+  g.player.y = 1;
+  assert.equal(g.moveOrAct(0, -1), true, 'Walk through North Street Gate');
+  assert.equal(g.currentWx, 1);
+  assert.equal(g.currentWy, 0, 'Seamlessly entered Neon Alley (1,0) via North Street Gate');
+  assert.ok(g.currentSector.npcs.some((n) => n.npcId === 'doc_kora'), 'Dr. Kora Lin lives in Neon Alley');
+
+  // Chef Riku synth-ramen restores HP & cools Heat
+  g.player.hp = 12;
+  g.player.heat = 55;
+  assert.equal(g.buyNoodleMeal(), true);
+  assert.equal(g.player.hp, g.player.maxHp);
+  assert.equal(g.player.heat, 0);
+
+  // Real-time top-down shooter/slasher simulation check (movement, walk animation, dash, bullet fire)
+  g.enterSector(2, 1, 2);
+  const startFx = g.player.fx;
+  g.updateRealtime(0.2, { moveX: 1, moveY: 0, aimWorldX: startFx + 4, aimWorldY: g.player.fy, firing: true, slashing: false });
+  assert.ok(g.player.fx > startFx, 'Real-time WASD moves player smoothly');
+  assert.equal(g.player.isMoving, true, 'Movement animation tracks moving state');
+  assert.ok(g.player.walkCycle > 0, 'Walk cycle advances during movement');
+  assert.equal(g.triggerDash(1, 0), true, 'Dodge-Dash triggers cleanly');
+
+  // City clock & vendor stocks persist across Save/Load
+  const restored = Game.deserialize(g.serialize());
+  assert.equal(restored.cityMinutes, g.cityMinutes);
+  assert.ok(restored.getVendorStock('doc_architect').length > 0);
 });
 
 console.log(`\nALL ${passed} SIMULATION TEST SUITES PASSED! ✓`);

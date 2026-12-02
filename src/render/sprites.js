@@ -2,6 +2,7 @@
 
 import { TILES } from '../world/tiles.js';
 import { getPixelSprite } from './pixelart.js';
+import { getPlayerSprite32 } from './playerSprite.js';
 import { getItemSpriteCanvas } from './itemSprites.js';
 import {
   getFloorTexture,
@@ -294,6 +295,41 @@ export function drawTile(ctx, tileId, px, py, size, biome, timeSec, neighbors = 
       ctx.fillRect(px + 12, py + 24, 6, 4);
       break;
     }
+
+    case TILES.STREET_GATE: {
+      // Glowing cyberpunk crosswalk stripes indicating seamless walk-across street border!
+      const pulse = 0.45 + 0.3 * Math.sin(timeSec * 4 + tx + ty);
+      ctx.fillStyle = `rgba(34, 211, 238, ${(pulse * 0.25).toFixed(3)})`;
+      ctx.fillRect(px, py, s, s);
+      ctx.fillStyle = `rgba(251, 191, 36, ${(0.55 + pulse * 0.35).toFixed(3)})`;
+      for (let i = 4; i < s - 4; i += 8) {
+        ctx.fillRect(px + i, py + 4, 4, s - 8);
+      }
+      ctx.strokeStyle = 'rgba(34, 211, 238, 0.7)';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(px + 1.5, py + 1.5, s - 3, s - 3);
+      break;
+    }
+
+    case TILES.NOODLE_BAR: {
+      // Neon Noodle Bar steel-and-wood counter with steaming bowls
+      ctx.fillStyle = '#2a1810';
+      ctx.fillRect(px + 2, py + 5, s - 4, s - 10);
+      ctx.fillStyle = '#7c3f1c';
+      ctx.fillRect(px + 3, py + 6, s - 6, s - 13);
+      ctx.fillStyle = '#fb923c';
+      ctx.fillRect(px + 3, py + 6, s - 6, 2);
+      // Tiny glowing ramen bowl
+      ctx.fillStyle = '#f8fafc';
+      ctx.beginPath();
+      ctx.arc(cx, cy + 1, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f59e0b';
+      ctx.beginPath();
+      ctx.arc(cx, cy + 1, 3, 0, Math.PI * 2);
+      ctx.fill();
+      break;
+    }
   }
 }
 
@@ -305,78 +341,55 @@ export function drawPlayerSprite(ctx, px, py, size, game, timeSec, flashAlpha = 
   const sdv = p.statuses.sandevistan > 0;
 
   ctx.save();
-  if (cloaked) ctx.globalAlpha = 0.48 + 0.14 * Math.sin(timeSec * 8);
+  if (cloaked) ctx.globalAlpha = 0.45 + 0.14 * Math.sin(timeSec * 8);
 
-  // Subtle cyan foot-ring
-  ctx.fillStyle = sdv ? 'rgba(34, 211, 238, 0.36)' : 'rgba(34, 211, 238, 0.2)';
+  const moving = !!p.isMoving;
+  const walkPhase = p.walkCycle || 0;
+  const strideBob = moving ? -Math.abs(Math.sin(walkPhase)) * 2.6 : 0;
+  const strideTilt = moving ? Math.sin(walkPhase) * 0.055 : 0;
+  const facing = p.facingX === -1 ? -1 : 1;
+
+  // Ground shadow + crisp cyan locator ring beneath boots (subtly compresses mid-stride!)
+  const shadowScale = moving ? 0.92 + Math.abs(Math.cos(walkPhase)) * 0.1 : 1;
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
   ctx.beginPath();
-  ctx.ellipse(cx, py + size - 5, size * 0.38, size * 0.16, 0, 0, Math.PI * 2);
+  ctx.ellipse(cx, py + size - 3, size * 0.36 * shadowScale, size * 0.13 * shadowScale, 0, 0, Math.PI * 2);
   ctx.fill();
-  ctx.strokeStyle = sdv ? '#ffffff' : '#22d3ee';
-  ctx.lineWidth = 1.6;
+
+  ctx.strokeStyle = sdv ? '#ffffff' : 'rgba(46, 230, 255, 0.78)';
+  ctx.lineWidth = 1.4;
+  ctx.beginPath();
+  ctx.ellipse(cx, py + size - 3, size * 0.38, size * 0.14, 0, 0, Math.PI * 2);
   ctx.stroke();
 
-  if (game.hasCyber('spider_rig')) {
-    ctx.strokeStyle = '#fb923c';
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.moveTo(cx - 6, cy);
-    ctx.lineTo(px + 2, py + 4);
-    ctx.moveTo(cx + 6, cy);
-    ctx.lineTo(px + size - 2, py + 4);
-    ctx.moveTo(cx - 6, cy + 3);
-    ctx.lineTo(px + 2, py + size - 7);
-    ctx.moveTo(cx + 6, cy + 3);
-    ctx.lineTo(px + size - 2, py + size - 7);
-    ctx.stroke();
+  // Render high-detail 32x32 dynamic edgerunner sprite with crisp stride animation & facing!
+  const spr32 = getPlayerSprite32(game, timeSec);
+  const drawS = Math.round(size * 1.12);
+  ctx.save();
+  ctx.translate(Math.round(cx), Math.round(py + size - 1 + strideBob));
+  if (strideTilt !== 0) ctx.rotate(strideTilt);
+  if (facing < 0) ctx.scale(-1, 1);
+  if (!drawCanvasPixelPerfect(ctx, spr32, -Math.round(drawS / 2), -drawS, drawS, drawS)) {
+    drawSpritePixelPerfect(ctx, 'player', -Math.round(size / 2), -size - 1, size, 0);
   }
+  ctx.restore();
 
-  if (game.hasCyber('thruster_legs')) {
-    ctx.fillStyle = '#fb923c';
-    ctx.fillRect(cx - 7, py + size - 8, 4, 4);
-    ctx.fillRect(cx + 3, py + size - 8, 4, 4);
-  }
-
-  drawSpritePixelPerfect(ctx, 'player', px, py - 2, size, 0);
-
-  if (game.hasCyber('smart_optics')) {
-    ctx.fillStyle = '#fb7185';
-    ctx.fillRect(cx - 4, py + Math.round(size * 0.2), 8, 2);
-  }
-
-  if (game.hasCyber('mantis_blades')) {
-    ctx.strokeStyle = '#f472b6';
-    ctx.lineWidth = 2.6;
-    ctx.beginPath();
-    ctx.moveTo(cx - 9, cy + 2);
-    ctx.lineTo(px + 1, cy - 7);
-    ctx.moveTo(cx + 9, cy + 2);
-    ctx.lineTo(px + size - 1, cy - 7);
-    ctx.stroke();
-  } else if (game.hasCyber('plasma_vent')) {
-    ctx.fillStyle = '#fb923c';
-    ctx.fillRect(px + 3, cy - 2, 5, 5);
-    ctx.fillRect(px + size - 8, cy - 2, 5, 5);
-  } else if (game.hasCyber('grapple_winch')) {
-    ctx.fillStyle = '#fbbf24';
-    ctx.fillRect(px + size - 8, cy - 1, 6, 4);
-  }
-
-  // Hit-flash overlay when player takes damage!
+  // Hit-flash overlay when player takes damage
   if (flashAlpha > 0.02) {
-    ctx.globalAlpha = flashAlpha * 0.72;
-    ctx.fillStyle = '#fb7185';
+    ctx.globalAlpha = flashAlpha * 0.68;
+    ctx.fillStyle = '#ff3b5c';
     ctx.beginPath();
-    ctx.arc(cx, cy - 1, size * 0.38, 0, Math.PI * 2);
+    ctx.arc(cx, cy - 2, size * 0.36, 0, Math.PI * 2);
     ctx.fill();
     ctx.globalAlpha = 1;
   }
 
+  // Subtle holographic shield rim when Holo-Shield is active
   if (p.shield > 0) {
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.88)';
-    ctx.lineWidth = 2;
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.78)';
+    ctx.lineWidth = 1.6;
     ctx.beginPath();
-    ctx.arc(cx, cy - 1, size * 0.48, 0, Math.PI * 2);
+    ctx.arc(cx, cy - 2, size * 0.48, 0, Math.PI * 2);
     ctx.stroke();
   }
 
@@ -416,6 +429,8 @@ export function drawEnemySprite(ctx, enemy, px, py, size, timeSec, flashAlpha = 
 
   const hover = ['drone', 'ally_drone', 'daemon', 'boss_archon'].includes(enemy.sprite)
     ? Math.sin(timeSec * 5 + px) * 2
+    : enemy.isMoving
+    ? -Math.abs(Math.sin(enemy.walkCycle || 0)) * 2.2
     : 0;
 
   if (!drawSpritePixelPerfect(ctx, enemy.sprite || 'scav', px, py - 2 + hover, size, 0)) {
@@ -482,6 +497,49 @@ export function drawEnemySprite(ctx, enemy, px, py, size, timeSec, flashAlpha = 
     ctx.fillStyle = '#fbbf24';
     ctx.fillText(label, cx, py + size + 9.5);
   }
+
+  ctx.restore();
+}
+
+export function drawNpcSprite(ctx, npc, px, py, size, timeSec = 0) {
+  const cx = px + size / 2;
+  const col = npc.color || '#22d3ee';
+  const bob = Math.sin(timeSec * 3.2 + (npc.x * 0.7 + npc.y)) * 1.1;
+
+  ctx.save();
+  // Ground friendly indicator ring
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.48)';
+  ctx.beginPath();
+  ctx.ellipse(cx, py + size - 5, size * 0.36, size * 0.14, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.strokeStyle = npc.openForBusiness ? col : '#64748b';
+  ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  ctx.ellipse(cx, py + size - 5, size * 0.38, size * 0.15, 0, 0, Math.PI * 2);
+  ctx.stroke();
+
+  if (!drawSpritePixelPerfect(ctx, npc.sprite || 'npc_citizen', px, py - 2 + bob, size, 0)) {
+    drawSpritePixelPerfect(ctx, 'npc_citizen', px, py - 2 + bob, size, 0);
+  }
+
+  // Crisp floating Name + Open/Closed status badge above NPC
+  const tagText =
+    npc.role === 'citizen'
+      ? npc.name
+      : `${npc.name.split(' ')[0]} ${npc.openForBusiness ? '●' : '○'}`;
+  ctx.font = '800 9.5px Inter, system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const tw = ctx.measureText(tagText).width + 8;
+  const tagY = py - 7;
+  ctx.fillStyle = 'rgba(7, 11, 20, 0.9)';
+  ctx.fillRect(cx - tw / 2, tagY - 6, tw, 12);
+  ctx.strokeStyle = npc.openForBusiness ? col : '#475569';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(cx - tw / 2, tagY - 6, tw, 12);
+  ctx.fillStyle = npc.openForBusiness ? col : '#94a3b8';
+  ctx.fillText(tagText, cx, tagY + 0.5);
 
   ctx.restore();
 }
