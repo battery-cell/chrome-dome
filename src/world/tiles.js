@@ -1,0 +1,61 @@
+// Tile definitions, destructibility, hazards, and interactive props
+
+export const TILES = {
+  FLOOR: 0,
+  WALL: 1,
+  WALL_NEON: 2,
+  DOOR_CLOSED: 3,
+  DOOR_OPEN: 4,
+  GLASS_WALL: 5,
+  CRATE: 6,          // Destructible cover (blocks movement, transparent to LOS)
+  WATER: 7,          // Conducts EMP/Electric!
+  ACID: 8,           // Corrodes AV & deals acid dmg
+  FIRE: 9,           // Burns actors standing in it
+  LASER_GATE: 10,    // Deals thermal dmg unless cloaked or disabled by terminal
+  STAIRS_DOWN: 11,
+  STAIRS_UP: 12,
+  TRANSIT_PAD: 13,   // World map fast travel pad
+  TERMINAL: 14,      // Hackable terminal (disables lasers/turrets, yields Eddies/Bits/Intel)
+  BARREL_FUEL: 15,   // Explodes in fiery radius 2 when shot or hit!
+  BARREL_CRYO: 16,   // Explodes in cryo freeze/cool burst when hit!
+  CHEST: 17,         // Cyber-Loot cache
+  RIPPER_CHAIR: 18,  // Safe Hub: Open Ripperdoc Clinic
+  SHOP_KIOSK: 19,    // Safe Hub: Open Black Market Arms Dealer
+  FIXER_TERM: 20,    // Safe Hub: Open Fixer Contracts
+  TINKER_BENCH: 21,  // Safe Hub: Open Tinker & Modding Bench
+  TERMINAL_HACKED: 22,
+  CHEST_OPEN: 23,
+  RUBBLE: 24,
+};
+
+export const TILE_INFO = {
+  [TILES.FLOOR]: { name: 'Composite Floor', walkable: true, opaque: false, cost: 1.0 },
+  [TILES.WALL]: { name: 'Reinforced Bulkhead', walkable: false, opaque: true, destructible: true, hp: 30 },
+  [TILES.WALL_NEON]: { name: 'Neon Conduit Wall', walkable: false, opaque: true, destructible: false },
+  [TILES.DOOR_CLOSED]: { name: 'Auto-Bulkhead Door', walkable: true, opaque: true, opensOnBump: true, cost: 1.2 },
+  [TILES.DOOR_OPEN]: { name: 'Open Doorway', walkable: true, opaque: false, cost: 1.0 },
+  [TILES.GLASS_WALL]: { name: 'Armored Glass', walkable: false, opaque: false, destructible: true, hp: 12 },
+  [TILES.CRATE]: { name: 'Cargo Cover Crate', walkable: false, opaque: false, destructible: true, hp: 14, cover: true },
+  [TILES.WATER]: { name: 'Conductive Coolant Pool', walkable: true, opaque: false, cost: 1.4, conductive: true },
+  [TILES.ACID]: { name: 'Corrosive Acid Leak', walkable: true, opaque: false, cost: 4.5, hazard: 'acid' },
+  [TILES.FIRE]: { name: 'Burning Plasma Fire', walkable: true, opaque: false, cost: 5.0, hazard: 'fire' },
+  [TILES.LASER_GATE]: { name: 'Security Laser Grid', walkable: true, opaque: false, cost: 5.5, hazard: 'laser' },
+  [TILES.STAIRS_DOWN]: { name: 'Elevator / Sub-Level Down (>)', walkable: true, opaque: false, cost: 1.0, interact: 'down' },
+  [TILES.STAIRS_UP]: { name: 'Elevator / Surface Up (<)', walkable: true, opaque: false, cost: 1.0, interact: 'up' },
+  [TILES.TRANSIT_PAD]: { name: 'Sprawl Mag-Transit Pad (M)', walkable: true, opaque: false, cost: 1.0, interact: 'worldmap' },
+  [TILES.TERMINAL]: { name: 'Encrypted Data Terminal (E)', walkable: false, opaque: false, interact: 'terminal' },
+  [TILES.TERMINAL_HACKED]: { name: 'Breached Terminal', walkable: false, opaque: false },
+  [TILES.BARREL_FUEL]: { name: 'Volatile Fuel Canister', walkable: false, opaque: false, destructible: true, explosive: 'fuel', hp: 6 },
+  [TILES.BARREL_CRYO]: { name: 'Pressurized Cryo Tank', walkable: false, opaque: false, destructible: true, explosive: 'cryo', hp: 6 },
+  [TILES.CHEST]: { name: 'Cyber-Loot Stash (E)', walkable: false, opaque: false, interact: 'chest' },
+  [TILES.CHEST_OPEN]: { name: 'Looted Stash', walkable: true, opaque: false, cost: 1.0 },
+  [TILES.RIPPER_CHAIR]: { name: 'Doc Vex Ripperdoc Chair (E)', walkable: false, opaque: false, interact: 'ripperdoc' },
+  [TILES.SHOP_KIOSK]: { name: 'Kestrel Black-Market Terminal (E)', walkable: false, opaque: false, interact: 'shop' },
+  [TILES.FIXER_TERM]: { name: 'Fixer Nyx Contract Board (E)', walkable: false, opaque: false, interact: 'contracts' },
+  [TILES.TINKER_BENCH]: { name: 'Cyber-Tinkering Workbench (E)', walkable: false, opaque: false, interact: 'tinker' },
+  [TILES.RUBBLE]: { name: 'Shattered Debris', walkable: true, opaque: false, cost: 1.2 },
+};
+
+export function getTileInfo(tileId) {
+  return TILE_INFO[tileId] || TILE_INFO[TILES.FLOOR];
+}

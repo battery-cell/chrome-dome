@@ -1,0 +1,927 @@
+// Textured 2.5D Renderer + Full Attack Animation, Projectile, Recoil, Hit-Flash & Pixel Particle Engine
+
+import { BIOMES } from '../data/world.js';
+import { TILES, getTileInfo } from '../world/tiles.js';
+import { drawTile, drawPlayerSprite, drawEnemySprite, drawFloorItem } from './sprites.js';
+import { bresenhamLine } from '../engine/fov.js';
+import { findPath } from '../engine/pathfinding.js';
+
+export const DEFAULT_TILE_SIZE = 38;
+
+export class CanvasRenderer {
+  constructor(canvas, audio) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.audio = audio;
+    this.tileSize = DEFAULT_TILE_SIZE;
+    this.camX = 0;
+    this.camY = 0;
+    this.camInit = false;
+    this.shake = 0;
+
+    // Per-actor animation state: id -> { lunges[], recoils[], slide, flashLife, flashMax, flashColor }
+    this.actorAnims = new Map();
+
+    // Active combat VFX lists
+    this.beams = [];
+    this.slashArcs = [];
+    this.projectiles = [];
+    this.muzzleFlashes = [];
+    this.shockwaves = [];
+    this.particles = [];
+    this.floatTexts = [];
+
+    this.hoverTile = null;
+    this.targeting = null;
+    this.cachedPathKey = '';
+    this.cachedPath = null;
+  }
+
+  getActorAnim(id) {
+    let a = this.actorAnims.get(id);
+    if (!a) {
+      a = { lunges: [], recoils: [], slide: null, flashLife: 0, flashMax: 0.14, flashColor: '#ffffff' };
+      this.actorAnims.set(id, a);
+    }
+    return a;
+  }
+
+  adjustZoom(delta) {
+    this.tileSize = Math.max(26, Math.min(52, this.tileSize + delta));
+    return this.tileSize;
+  }
+
+  setTileSize(size) {
+    if (Number.isFinite(size)) {
+      this.tileSize = Math.max(26, Math.min(52, Math.round(size)));
+    }
+    return this.tileSize;
+  }
+
+  resize() {
+    const parent = this.canvas.parentElement;
+    if (!parent) return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = parent.clientWidth;
+    const h = parent.clientHeight;
+    this.canvas.width = Math.max(1, Math.floor(w * dpr));
+    this.canvas.height = Math.max(1, Math.floor(h * dpr));
+    this.canvas.style.width = `${w}px`;
+    this.canvas.style.height = `${h}px`;
+    this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.viewW = w;
+    this.viewH = h;
+  }
+
+  spawnParticles(tileX, tileY, count, color, dirAngle = null, spread = Math.PI * 2, speed = 2.6) {
+    for (let i = 0; i < count; i++) {
+      const ang = dirAngle !== null ? dirAngle + (Math.random() - 0.5) * spread : Math.random() * Math.PI * 2;
+      const spd = speed * (0.45 + Math.random() * 0.95);
+      const life = 0.22 + Math.random() * 0.28;
+      this.particles.push({
+        x: tileX + 0.5 + (Math.random() - 0.5) * 0.2,
+        y: tileY + 0.5 + (Math.random() - 0.5) * 0.2,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        size: 2.5 + Math.random() * 2.5,
+        color: i % 3 === 0 ? '#ffffff' : color,
+        life,
+        maxLife: life,
+      });
+    }
+  }
+
+  ingestEvents(events) {
+    for (const ev of events) {
+      switch (ev.type) {
+        case 'sound':
+          if (this.audio) this.audio.play(ev.name);
+          break;
+
+        case 'shake':
+          this.shake = Math.min(14, this.shake + (ev.amount || 5));
+          break;
+
+        case 'slide': {
+          const anim = this.getActorAnim(ev.actorId);
+          anim.slide = {
+            dx: ev.fromX - ev.toX,
+            dy: ev.fromY - ev.toY,
+            t: 0,
+            dur: ev.duration || 0.1,
+            arc: !!ev.arc,
+          };
+          break;
+        }
+
+        case 'meleeAnim': {
+          const dx = ev.toX - ev.fromX;
+          const dy = ev.toY - ev.fromY;
+          const len = Math.hypot(dx, dy) || 1;
+          const nx = dx / len;
+          const ny = dy / len;
+          const angle = Math.atan2(dy, dx);
+          const delay = ev.delay || 0;
+
+          // Attacker lunge forward toward target!
+          const atkAnim = this.getActorAnim(ev.attackerId);
+          atkAnim.lunges.push({ dx: nx * 0.48, dy: ny * 0.48, t: -delay, dur: 0.18 });
+
+          // Sweeping weapon slash arc!
+          this.slashArcs.push({
+            x: ev.toX,
+            y: ev.toY,
+            angle,
+            color: ev.color || '#22d3ee',
+            crit: !!ev.crit,
+            style: ev.style || 'slash',
+            t: -delay,
+            dur: ev.crit ? 0.26 : 0.2,
+          });
+
+          if (ev.hit) {
+            this.spawnParticles(ev.toX, ev.toY, ev.crit ? 16 : 9, ev.color || '#22d3ee', angle, 1.3, ev.crit ? 3.8 : 2.6);
+          }
+          break;
+        }
+
+        case 'rangedAnim': {
+          const dx = ev.x2 - ev.x1;
+          const dy = ev.y2 - ev.y1;
+          const len = Math.hypot(dx, dy) || 1;
+          const nx = dx / len;
+          const ny = dy / len;
+          const angle = Math.atan2(dy, dx);
+
+          // Shooter weapon recoil kickback!
+          if (ev.attackerId) {
+            const shooterAnim = this.getActorAnim(ev.attackerId);
+            shooterAnim.recoils.push({ dx: -nx * 0.2, dy: -ny * 0.2, t: 0, dur: 0.13 });
+          }
+
+          // Bright muzzle flash!
+          this.muzzleFlashes.push({
+            x: ev.x1 + nx * 0.42,
+            y: ev.y1 + ny * 0.42,
+            color: ev.color || '#fbbf24',
+            life: 0.1,
+            maxLife: 0.1,
+          });
+
+          if (ev.fireMode === 'cone') {
+            // Flechette shotgun fan of 7 rapid tracers!
+            for (let p = -3; p <= 3; p++) {
+              const a = angle + p * 0.14;
+              const dist = Math.min(5.2, Math.max(2.6, len + (Math.random() - 0.5) * 0.8));
+              this.projectiles.push({
+                x1: ev.x1,
+                y1: ev.y1,
+                x2: ev.x1 + Math.cos(a) * dist,
+                y2: ev.y1 + Math.sin(a) * dist,
+                color: ev.color || '#fb923c',
+                curved: false,
+                t: -Math.random() * 0.03,
+                dur: 0.13,
+                sparked: false,
+              });
+            }
+          } else if (ev.fireMode === 'pierce') {
+            // High-energy Gauss Railgun / Neural Lance beam + shock rings!
+            this.beams.push({
+              x1: ev.x1,
+              y1: ev.y1,
+              x2: ev.x2,
+              y2: ev.y2,
+              color: ev.color || '#22d3ee',
+              thick: true,
+              life: 0.3,
+              maxLife: 0.3,
+            });
+            this.spawnParticles(ev.x2, ev.y2, 14, ev.color || '#22d3ee', angle, 1.4, 3.4);
+          } else if (ev.fireMode === 'hack' || ev.damageType === 'electric') {
+            // Jagged crackling lightning / data-spike bolt!
+            this.beams.push({
+              x1: ev.x1,
+              y1: ev.y1,
+              x2: ev.x2,
+              y2: ev.y2,
+              color: ev.color || '#38bdf8',
+              jagged: true,
+              life: 0.24,
+              maxLife: 0.24,
+            });
+            this.spawnParticles(ev.x2, ev.y2, 10, ev.color || '#38bdf8');
+          } else {
+            // Single / Burst / Smart-Link travelling projectile bolts!
+            const count = ev.shots || 1;
+            const travelDur = Math.max(0.11, Math.min(0.22, len * 0.026));
+            for (let s = 0; s < count; s++) {
+              this.projectiles.push({
+                x1: ev.x1,
+                y1: ev.y1,
+                x2: ev.x2 + (count > 1 ? (Math.random() - 0.5) * 0.18 : 0),
+                y2: ev.y2 + (count > 1 ? (Math.random() - 0.5) * 0.18 : 0),
+                color: ev.color || '#fbbf24',
+                curved: !!ev.curved,
+                t: -s * 0.055,
+                dur: travelDur,
+                sparked: false,
+              });
+            }
+          }
+          break;
+        }
+
+        case 'hitFlash': {
+          const anim = this.getActorAnim(ev.actorId);
+          anim.flashLife = ev.heavy ? 0.18 : 0.13;
+          anim.flashMax = anim.flashLife;
+          anim.flashColor = ev.color || '#ffffff';
+
+          const dx = ev.toX - ev.fromX;
+          const dy = ev.toY - ev.fromY;
+          const len = Math.hypot(dx, dy) || 1;
+          const mag = ev.heavy ? 0.32 : 0.2;
+          anim.recoils.push({ dx: (dx / len) * mag, dy: (dy / len) * mag, t: 0, dur: 0.15 });
+          break;
+        }
+
+        case 'deathBurst': {
+          this.spawnParticles(ev.x, ev.y, 22, ev.color || '#f43f5e', null, Math.PI * 2, 3.6);
+          this.shockwaves.push({ x: ev.x, y: ev.y, radius: 0.8, color: ev.color || '#f43f5e', life: 0.24, maxLife: 0.24, fill: false });
+          break;
+        }
+
+        case 'beam':
+          this.beams.push({ ...ev, life: 0.24, maxLife: 0.24 });
+          break;
+
+        case 'slash':
+          this.slashArcs.push({ x: ev.x, y: ev.y, angle: -Math.PI / 4, color: ev.color || '#22d3ee', style: 'slash', t: 0, dur: 0.2 });
+          break;
+
+        case 'shockwave':
+        case 'explosion':
+          this.shockwaves.push({ ...ev, life: 0.36, maxLife: 0.36, fill: ev.type === 'explosion' });
+          if (ev.type === 'explosion') {
+            this.spawnParticles(ev.x, ev.y, 26, ev.color || '#fb923c', null, Math.PI * 2, 4.5);
+          }
+          break;
+
+        case 'floatText':
+          this.floatTexts.push({ ...ev, life: 1.05, maxLife: 1.05, oy: 0 });
+          break;
+      }
+    }
+  }
+
+  updateActorAnims(dt) {
+    for (const [id, anim] of this.actorAnims.entries()) {
+      if (anim.flashLife > 0) anim.flashLife = Math.max(0, anim.flashLife - dt);
+
+      if (anim.slide) {
+        anim.slide.t += dt;
+        if (anim.slide.t >= anim.slide.dur) anim.slide = null;
+      }
+
+      for (let i = anim.lunges.length - 1; i >= 0; i--) {
+        anim.lunges[i].t += dt;
+        if (anim.lunges[i].t >= anim.lunges[i].dur) anim.lunges.splice(i, 1);
+      }
+
+      for (let i = anim.recoils.length - 1; i >= 0; i--) {
+        anim.recoils[i].t += dt;
+        if (anim.recoils[i].t >= anim.recoils[i].dur) anim.recoils.splice(i, 1);
+      }
+
+      if (!anim.slide && anim.lunges.length === 0 && anim.recoils.length === 0 && anim.flashLife <= 0 && id !== 'player') {
+        this.actorAnims.delete(id);
+      }
+    }
+  }
+
+  getActorVisualOffset(id, ts) {
+    const anim = this.actorAnims.get(id);
+    if (!anim) return { ox: 0, oy: 0, flash: 0, flashColor: '#ffffff' };
+
+    let ox = 0;
+    let oy = 0;
+
+    if (anim.slide) {
+      const p = Math.max(0, Math.min(1, anim.slide.t / anim.slide.dur));
+      const ease = 1 - Math.pow(1 - p, 2);
+      ox += anim.slide.dx * (1 - ease) * ts;
+      oy += anim.slide.dy * (1 - ease) * ts;
+      if (anim.slide.arc) {
+        oy -= Math.sin(p * Math.PI) * (ts * 0.6);
+      }
+    }
+
+    for (const l of anim.lunges) {
+      if (l.t < 0) continue;
+      const p = Math.min(1, l.t / l.dur);
+      // Fast snap-forward peak at p=0.35, smooth return to 0!
+      const curve = p < 0.35 ? Math.sin((p / 0.35) * (Math.PI / 2)) : Math.cos(((p - 0.35) / 0.65) * (Math.PI / 2));
+      ox += l.dx * curve * ts;
+      oy += l.dy * curve * ts;
+    }
+
+    for (const r of anim.recoils) {
+      if (r.t < 0) continue;
+      const p = Math.min(1, r.t / r.dur);
+      const curve = Math.sin(p * Math.PI);
+      ox += r.dx * curve * ts;
+      oy += r.dy * curve * ts;
+    }
+
+    const flash = anim.flashMax > 0 ? anim.flashLife / anim.flashMax : 0;
+    return { ox, oy, flash, flashColor: anim.flashColor };
+  }
+
+  screenToTile(clientX, clientY) {
+    const rect = this.canvas.getBoundingClientRect();
+    const sx = clientX - rect.left;
+    const sy = clientY - rect.top;
+    const wx = Math.floor((sx + this.camX) / this.tileSize);
+    const wy = Math.floor((sy + this.camY) / this.tileSize);
+    return { x: wx, y: wy };
+  }
+
+  drawCornerBracket(ctx, px, py, s, color, pad = 2, len = 8, width = 2.4) {
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.beginPath();
+    ctx.moveTo(px + pad, py + pad + len);
+    ctx.lineTo(px + pad, py + pad);
+    ctx.lineTo(px + pad + len, py + pad);
+    ctx.moveTo(px + s - pad - len, py + pad);
+    ctx.lineTo(px + s - pad, py + pad);
+    ctx.lineTo(px + s - pad, py + pad + len);
+    ctx.moveTo(px + s - pad, py + s - pad - len);
+    ctx.lineTo(px + s - pad, py + s - pad);
+    ctx.lineTo(px + s - pad - len, py + s - pad);
+    ctx.moveTo(px + pad + len, py + s - pad);
+    ctx.lineTo(px + pad, py + s - pad);
+    ctx.lineTo(px + pad, py + s - pad - len);
+    ctx.stroke();
+  }
+
+  drawMicroTag(ctx, cx, bottomY, text, color) {
+    ctx.font = '800 9.5px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const w = ctx.measureText(text).width + 8;
+    ctx.fillStyle = 'rgba(7, 10, 17, 0.9)';
+    ctx.fillRect(cx - w / 2, bottomY - 7, w, 13);
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(cx - w / 2, bottomY - 7, w, 13);
+    ctx.fillStyle = color;
+    ctx.fillText(text, cx, bottomY);
+  }
+
+  render(game, dt = 0.016, timeSec = 0) {
+    if (!this.viewW || !this.viewH) this.resize();
+    this.updateActorAnims(dt);
+
+    const ctx = this.ctx;
+    const sec = game.currentSector;
+    const biome = BIOMES[sec.biomeId] || BIOMES.slums;
+    const ts = this.tileSize;
+
+    const targetCamX = game.player.x * ts + ts / 2 - this.viewW / 2;
+    const targetCamY = game.player.y * ts + ts / 2 - this.viewH / 2;
+    if (!this.camInit) {
+      this.camX = targetCamX;
+      this.camY = targetCamY;
+      this.camInit = true;
+    } else {
+      this.camX += (targetCamX - this.camX) * Math.min(1, dt * 14);
+      this.camY += (targetCamY - this.camY) * Math.min(1, dt * 14);
+    }
+
+    let shakeX = 0;
+    let shakeY = 0;
+    if (this.shake > 0.2) {
+      shakeX = (Math.random() - 0.5) * this.shake * 2;
+      shakeY = (Math.random() - 0.5) * this.shake * 2;
+      this.shake *= Math.pow(0.05, dt);
+    } else {
+      this.shake = 0;
+    }
+
+    ctx.fillStyle = '#070a11';
+    ctx.fillRect(0, 0, this.viewW, this.viewH);
+
+    ctx.save();
+    ctx.translate(Math.round(-this.camX + shakeX), Math.round(-this.camY + shakeY));
+
+    const startX = Math.max(0, Math.floor(this.camX / ts) - 1);
+    const endX = Math.min(sec.width - 1, Math.ceil((this.camX + this.viewW) / ts) + 1);
+    const startY = Math.max(0, Math.floor(this.camY / ts) - 1);
+    const endY = Math.min(sec.height - 1, Math.ceil((this.camY + this.viewH) / ts) + 1);
+
+    const tileAt = (x, y) => {
+      if (x < 0 || x >= sec.width || y < 0 || y >= sec.height) return TILES.WALL_NEON;
+      return sec.tiles[y * sec.width + x];
+    };
+
+    const interactiveTags = [];
+
+    // 1. Textured 2.5D Tiles + Fog of War
+    for (let y = startY; y <= endY; y++) {
+      for (let x = startX; x <= endX; x++) {
+        const idx = y * sec.width + x;
+        if (!sec.explored[idx]) continue;
+        const vis = sec.visible[idx] === 1;
+        const t = sec.tiles[idx];
+        const px = x * ts;
+        const py = y * ts;
+        const neighbors = {
+          n: tileAt(x, y - 1),
+          s: tileAt(x, y + 1),
+          w: tileAt(x - 1, y),
+          e: tileAt(x + 1, y),
+        };
+        drawTile(ctx, t, px, py, ts, biome, timeSec, neighbors, x, y);
+
+        if (!vis) {
+          ctx.fillStyle = 'rgba(7, 11, 20, 0.56)';
+          ctx.fillRect(px, py, ts, ts);
+        } else {
+          if (t === TILES.TERMINAL) interactiveTags.push({ x, y, text: 'HACK', color: '#34d399' });
+          else if (t === TILES.CHEST) interactiveTags.push({ x, y, text: 'LOOT', color: '#fbbf24' });
+          else if (t === TILES.STAIRS_DOWN) interactiveTags.push({ x, y, text: 'DOWN', color: '#22d3ee' });
+          else if (t === TILES.STAIRS_UP) interactiveTags.push({ x, y, text: 'UP', color: '#34d399' });
+          else if (t === TILES.TRANSIT_PAD && !sec.safe) interactiveTags.push({ x, y, text: 'MAP', color: '#22d3ee' });
+        }
+      }
+    }
+
+    // 2. Hover A* Movement Path Preview
+    if (!this.targeting && this.hoverTile) {
+      const hx = this.hoverTile.x;
+      const hy = this.hoverTile.y;
+      if (hx >= 0 && hx < sec.width && hy >= 0 && hy < sec.height && sec.explored[hy * sec.width + hx]) {
+        const pKey = `${sec.key}:${game.turn}:${game.player.x},${game.player.y}->${hx},${hy}`;
+        if (pKey !== this.cachedPathKey) {
+          this.cachedPathKey = pKey;
+          const info = getTileInfo(sec.tiles[hy * sec.width + hx]);
+          const dist = Math.hypot(hx - game.player.x, hy - game.player.y);
+          if (info.walkable && dist > 1.2 && dist <= 16) {
+            this.cachedPath = findPath(
+              game.player.x,
+              game.player.y,
+              hx,
+              hy,
+              sec.width,
+              sec.height,
+              (x, y) => {
+                if (!sec.explored[y * sec.width + x]) return Infinity;
+                const inf = getTileInfo(sec.tiles[y * sec.width + x]);
+                if (!inf.walkable) return Infinity;
+                if (game.getActorAt(x, y, sec)) return 10;
+                return inf.cost || 1;
+              },
+              140
+            );
+          } else {
+            this.cachedPath = null;
+          }
+        }
+        if (this.cachedPath && this.cachedPath.length > 0) {
+          ctx.fillStyle = 'rgba(34, 211, 238, 0.36)';
+          for (const step of this.cachedPath) {
+            ctx.beginPath();
+            ctx.arc(step.x * ts + ts / 2, step.y * ts + ts / 2, 3.2, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+      }
+    }
+
+    // 3. Hub Signage Pills
+    if (sec.props && sec.props.length > 0) {
+      ctx.font = '800 12px Inter, system-ui, sans-serif';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (const prop of sec.props) {
+        const px = prop.x * ts + ts / 2;
+        const py = prop.y * ts + ts / 2;
+        const w = ctx.measureText(prop.label).width + 18;
+        ctx.fillStyle = 'rgba(11, 15, 24, 0.94)';
+        ctx.fillRect(px - w / 2, py - 12, w, 24);
+        ctx.strokeStyle = prop.color;
+        ctx.lineWidth = 1.8;
+        ctx.strokeRect(px - w / 2, py - 12, w, 24);
+        ctx.fillStyle = '#f8fafc';
+        ctx.fillText(prop.label, px, py + 0.5);
+      }
+    }
+
+    // 4. Interactive Tile Micro-Tags
+    for (const tag of interactiveTags) {
+      this.drawMicroTag(ctx, tag.x * ts + ts / 2, tag.y * ts + ts - 1, tag.text, tag.color);
+    }
+
+    // 5. Chrono-Tether Anchor
+    if (game.player.chronoAnchor && game.player.chronoAnchor.sectorKey === sec.key) {
+      const anc = game.player.chronoAnchor;
+      const ax = anc.x * ts + ts / 2;
+      const ay = anc.y * ts + ts / 2;
+      ctx.strokeStyle = '#c084fc';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      ctx.arc(ax, ay, 14 + Math.sin(timeSec * 6) * 2, 0, Math.PI * 2);
+      ctx.stroke();
+      this.drawMicroTag(ctx, ax, anc.y * ts + ts + 2, 'ANCHOR', '#c084fc');
+    }
+
+    // 6. Floor Loot (miniature real item sprites!)
+    for (const entry of sec.items) {
+      const idx = entry.y * sec.width + entry.x;
+      if (!sec.explored[idx]) continue;
+      if (!sec.visible[idx] && !(game.player.statuses.ping > 0)) continue;
+      drawFloorItem(ctx, entry.item, entry.x * ts, entry.y * ts, ts, timeSec);
+    }
+
+    // 7. Sandevistan Afterimages
+    for (const ghost of game.afterimages) {
+      ctx.save();
+      ctx.globalAlpha = ghost.alpha * 0.65;
+      ctx.fillStyle = ghost.color || '#22d3ee';
+      ctx.fillRect(ghost.x * ts + 8, ghost.y * ts + 5, ts - 16, ts - 10);
+      ctx.restore();
+    }
+
+    // 8. Enemies & Allies (with Lunge, Recoil, Slide & Hit-Flash!)
+    for (const en of sec.enemies) {
+      if (en.hp <= 0) continue;
+      const idx = en.y * sec.width + en.x;
+      const visible = sec.visible[idx] === 1 || en.isAlly || game.player.statuses.ping > 0;
+      if (!visible) continue;
+      const vOff = this.getActorVisualOffset(en.uid, ts);
+      drawEnemySprite(ctx, en, en.x * ts + vOff.ox, en.y * ts + vOff.oy, ts, timeSec, vOff.flash, vOff.flashColor);
+    }
+
+    // 9. Player (with Lunge, Recoil, Jump-Arc & Hit-Flash!)
+    const pOff = this.getActorVisualOffset('player', ts);
+    drawPlayerSprite(ctx, game.player.x * ts + pOff.ox, game.player.y * ts + pOff.oy, ts, game, timeSec, pOff.flash);
+
+    // 10. Targeting Reticles & Hover Corner Brackets
+    if (this.targeting) {
+      const t = this.targeting;
+      const px = game.player.x * ts + ts / 2;
+      const py = game.player.y * ts + ts / 2;
+      if (t.range) {
+        ctx.strokeStyle = t.color || 'rgba(34, 211, 238, 0.6)';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([7, 5]);
+        ctx.beginPath();
+        ctx.arc(px, py, (t.range + 0.5) * ts, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+      if (this.hoverTile) {
+        const line = bresenhamLine(game.player.x, game.player.y, this.hoverTile.x, this.hoverTile.y);
+        ctx.fillStyle = 'rgba(34, 211, 238, 0.18)';
+        for (let i = 1; i < line.length; i++) {
+          ctx.fillRect(line[i].x * ts + 2, line[i].y * ts + 2, ts - 4, ts - 4);
+        }
+        if (t.aoeRadius) {
+          ctx.fillStyle = 'rgba(251, 146, 60, 0.14)';
+          ctx.beginPath();
+          ctx.arc(this.hoverTile.x * ts + ts / 2, this.hoverTile.y * ts + ts / 2, (t.aoeRadius + 0.5) * ts, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = t.color || '#fb923c';
+          ctx.lineWidth = 2.4;
+          ctx.stroke();
+        }
+      }
+    }
+
+    if (this.hoverTile && this.hoverTile.x >= 0 && this.hoverTile.x < sec.width && this.hoverTile.y >= 0 && this.hoverTile.y < sec.height) {
+      const hoveredActor = game.getActorAt(this.hoverTile.x, this.hoverTile.y, sec);
+      const isHostileHover = hoveredActor && hoveredActor !== game.player && game.isHostileToPlayer(hoveredActor);
+      const bracketCol = this.targeting ? (this.targeting.color || '#f472b6') : isHostileHover ? '#f43f5e' : '#f8fafc';
+      this.drawCornerBracket(ctx, this.hoverTile.x * ts, this.hoverTile.y * ts, ts, bracketCol);
+    }
+
+    // 11. Combat Animations: Muzzle Flashes, Projectiles, Beams, Crescent Slashes, Shockwaves, Pixel Particles, Floating Numbers!
+    this.renderEffects(ctx, dt, ts);
+    ctx.restore();
+
+    if (game.player.statuses.sandevistan > 0) {
+      const grad = ctx.createRadialGradient(this.viewW / 2, this.viewH / 2, this.viewW * 0.3, this.viewW / 2, this.viewH / 2, this.viewW * 0.7);
+      grad.addColorStop(0, 'rgba(34, 211, 238, 0)');
+      grad.addColorStop(1, 'rgba(34, 211, 238, 0.24)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, this.viewW, this.viewH);
+    }
+
+    // Low-HP danger pulse vignette (< 28% HP) so you never accidentally flatline!
+    if (!game.gameOver && game.player.maxHp > 0 && game.player.hp / game.player.maxHp <= 0.28) {
+      const pulse = 0.16 + 0.12 * Math.sin(timeSec * 6.5);
+      const grad = ctx.createRadialGradient(this.viewW / 2, this.viewH / 2, this.viewW * 0.28, this.viewW / 2, this.viewH / 2, this.viewW * 0.72);
+      grad.addColorStop(0, 'rgba(244, 63, 94, 0)');
+      grad.addColorStop(1, `rgba(244, 63, 94, ${pulse.toFixed(3)})`);
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, this.viewW, this.viewH);
+    }
+  }
+
+  renderEffects(ctx, dt, ts) {
+    // A. Muzzle Flashes
+    for (let i = this.muzzleFlashes.length - 1; i >= 0; i--) {
+      const m = this.muzzleFlashes[i];
+      m.life -= dt;
+      if (m.life <= 0) { this.muzzleFlashes.splice(i, 1); continue; }
+      const alpha = m.life / m.maxLife;
+      const cx = (m.x + 0.5) * ts;
+      const cy = (m.y + 0.5) * ts;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = m.color;
+      ctx.beginPath();
+      ctx.arc(cx, cy, ts * 0.34 * alpha, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(cx, cy, ts * 0.16 * alpha, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // B. Travelling Projectiles / Tracer Bolts
+    for (let i = this.projectiles.length - 1; i >= 0; i--) {
+      const pr = this.projectiles[i];
+      pr.t += dt;
+      if (pr.t < 0) continue;
+      const p = Math.min(1, pr.t / pr.dur);
+      const pTail = Math.max(0, p - 0.32);
+
+      const evalPos = (u) => {
+        const x1 = (pr.x1 + 0.5) * ts;
+        const y1 = (pr.y1 + 0.5) * ts;
+        const x2 = (pr.x2 + 0.5) * ts;
+        const y2 = (pr.y2 + 0.5) * ts;
+        if (!pr.curved) {
+          return { x: x1 + (x2 - x1) * u, y: y1 + (y2 - y1) * u };
+        }
+        const mx = (x1 + x2) / 2 + (y2 - y1) * 0.25;
+        const my = (y1 + y2) / 2 - (x2 - x1) * 0.25;
+        const inv = 1 - u;
+        return {
+          x: inv * inv * x1 + 2 * inv * u * mx + u * u * x2,
+          y: inv * inv * y1 + 2 * inv * u * my + u * u * y2,
+        };
+      };
+
+      const head = evalPos(p);
+      const tail = evalPos(pTail);
+
+      ctx.save();
+      // Glowing outer tracer
+      ctx.strokeStyle = pr.color;
+      ctx.lineWidth = 4.5;
+      ctx.lineCap = 'round';
+      ctx.beginPath();
+      ctx.moveTo(tail.x, tail.y);
+      ctx.lineTo(head.x, head.y);
+      ctx.stroke();
+
+      // Bright hot white core bolt
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(tail.x + (head.x - tail.x) * 0.35, tail.y + (head.y - tail.y) * 0.35);
+      ctx.lineTo(head.x, head.y);
+      ctx.stroke();
+      ctx.restore();
+
+      if (p >= 1) {
+        if (!pr.sparked) {
+          pr.sparked = true;
+          const ang = Math.atan2(pr.y2 - pr.y1, pr.x2 - pr.x1);
+          this.spawnParticles(pr.x2, pr.y2, 7, pr.color, ang, 1.5, 2.8);
+        }
+        this.projectiles.splice(i, 1);
+      }
+    }
+
+    // C. High-Energy Beams & Jagged Lightning/Hack Arcs
+    for (let i = this.beams.length - 1; i >= 0; i--) {
+      const b = this.beams[i];
+      b.life -= dt;
+      if (b.life <= 0) { this.beams.splice(i, 1); continue; }
+      const alpha = b.life / b.maxLife;
+      const x1 = (b.x1 + 0.5) * ts;
+      const y1 = (b.y1 + 0.5) * ts;
+      const x2 = (b.x2 + 0.5) * ts;
+      const y2 = (b.y2 + 0.5) * ts;
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.lineCap = 'round';
+
+      if (b.jagged) {
+        // Crackling EMP / Hacker Lightning Bolt!
+        const segs = 7;
+        const dx = x2 - x1;
+        const dy = y2 - y1;
+        const nx = -dy / (Math.hypot(dx, dy) || 1);
+        const ny = dx / (Math.hypot(dx, dy) || 1);
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        for (let s = 1; s < segs; s++) {
+          const frac = s / segs;
+          const jitter = (Math.random() - 0.5) * 14;
+          ctx.lineTo(x1 + dx * frac + nx * jitter, y1 + dy * frac + ny * jitter);
+        }
+        ctx.lineTo(x2, y2);
+        ctx.strokeStyle = b.color || '#38bdf8';
+        ctx.lineWidth = 4;
+        ctx.stroke();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+      } else {
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        if (b.curved) {
+          const mx = (x1 + x2) / 2 + (y2 - y1) * 0.22;
+          const my = (y1 + y2) / 2 - (x2 - x1) * 0.22;
+          ctx.quadraticCurveTo(mx, my, x2, y2);
+        } else {
+          ctx.lineTo(x2, y2);
+        }
+        ctx.strokeStyle = b.color || '#22d3ee';
+        ctx.lineWidth = b.thick ? 8 * alpha : 4 * alpha;
+        ctx.stroke();
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = b.thick ? 3 * alpha : 1.5 * alpha;
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // D. Sweeping Crescent Melee Slash Arcs!
+    for (let i = this.slashArcs.length - 1; i >= 0; i--) {
+      const s = this.slashArcs[i];
+      s.t += dt;
+      if (s.t < 0) continue;
+      if (s.t >= s.dur) { this.slashArcs.splice(i, 1); continue; }
+      const p = s.t / s.dur;
+      const alpha = 1 - Math.pow(p, 1.5);
+      const cx = (s.x + 0.5) * ts;
+      const cy = (s.y + 0.5) * ts;
+      const radius = ts * (s.crit ? 0.68 : 0.54);
+
+      const drawSweep = (baseAngle, flip = 1) => {
+        const span = Math.PI * 0.85;
+        const head = baseAngle - (span / 2) * flip + span * Math.min(1, p * 1.45) * flip;
+        const tail = baseAngle - (span / 2) * flip + span * Math.max(0, (p - 0.28) * 1.2) * flip;
+        const startA = flip > 0 ? tail : head;
+        const endA = flip > 0 ? head : tail;
+
+        ctx.beginPath();
+        ctx.arc(cx, cy, radius, startA, endA);
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = (s.crit ? 7 : 5) * alpha;
+        ctx.lineCap = 'round';
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.arc(cx, cy, radius * 0.94, startA, endA);
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = (s.crit ? 3 : 2) * alpha;
+        ctx.stroke();
+      };
+
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      drawSweep(s.angle, 1);
+      if (s.style === 'cross' || s.crit) {
+        drawSweep(s.angle, -1);
+      }
+      if (s.style === 'heavy') {
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = 3 * alpha;
+        ctx.beginPath();
+        ctx.arc(cx, cy, ts * (0.25 + 0.65 * p), 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // E. Shockwaves & Explosions
+    for (let i = this.shockwaves.length - 1; i >= 0; i--) {
+      const w = this.shockwaves[i];
+      w.life -= dt;
+      if (w.life <= 0) { this.shockwaves.splice(i, 1); continue; }
+      const prog = 1 - w.life / w.maxLife;
+      const r = (w.radius + 0.5) * ts * (0.3 + 0.7 * prog);
+      const cx = (w.x + 0.5) * ts;
+      const cy = (w.y + 0.5) * ts;
+      ctx.save();
+      ctx.globalAlpha = 1 - prog;
+      if (w.fill) {
+        ctx.fillStyle = w.color || '#fb923c';
+        ctx.beginPath();
+        ctx.arc(cx, cy, r * 0.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.strokeStyle = w.color || '#22d3ee';
+      ctx.lineWidth = 3.5;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // F. Crisp Pixel Sparks & Impact Debris Particles
+    for (let i = this.particles.length - 1; i >= 0; i--) {
+      const pt = this.particles[i];
+      pt.life -= dt;
+      if (pt.life <= 0) { this.particles.splice(i, 1); continue; }
+      pt.x += pt.vx * dt;
+      pt.y += pt.vy * dt;
+      pt.vx *= Math.pow(0.08, dt);
+      pt.vy *= Math.pow(0.08, dt);
+      const alpha = pt.life / pt.maxLife;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = pt.color;
+      const sz = Math.max(1.5, pt.size * alpha);
+      ctx.fillRect(pt.x * ts - sz / 2, pt.y * ts - sz / 2, sz, sz);
+      ctx.restore();
+    }
+
+    // G. Floating Damage & Status Numbers
+    ctx.font = '800 15px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    for (let i = this.floatTexts.length - 1; i >= 0; i--) {
+      const f = this.floatTexts[i];
+      f.life -= dt;
+      f.oy -= dt * 32;
+      if (f.life <= 0) { this.floatTexts.splice(i, 1); continue; }
+      const px = f.x * ts + ts / 2;
+      const py = f.y * ts + f.oy;
+      ctx.save();
+      ctx.globalAlpha = Math.min(1, f.life * 2);
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = '#05080f';
+      ctx.strokeText(f.text, px, py);
+      ctx.fillStyle = f.color || '#fff';
+      ctx.fillText(f.text, px, py);
+      ctx.restore();
+    }
+  }
+}
+
+export function renderMinimap(canvas, game) {
+  if (!canvas || !game) return;
+  const sec = game.currentSector;
+  const ctx = canvas.getContext('2d');
+  const w = canvas.width;
+  const h = canvas.height;
+  const cw = w / sec.width;
+  const ch = h / sec.height;
+
+  ctx.fillStyle = '#070a12';
+  ctx.fillRect(0, 0, w, h);
+
+  for (let y = 0; y < sec.height; y++) {
+    for (let x = 0; x < sec.width; x++) {
+      const idx = y * sec.width + x;
+      if (!sec.explored[idx]) continue;
+      const t = sec.tiles[idx];
+      const vis = sec.visible[idx] === 1;
+      let col = null;
+      if (t === TILES.STAIRS_DOWN || t === TILES.TRANSIT_PAD) col = '#22d3ee';
+      else if (t === TILES.STAIRS_UP) col = '#34d399';
+      else if (t === TILES.TERMINAL) col = '#4ade80';
+      else if (t === TILES.CHEST) col = '#fbbf24';
+      else if (t === TILES.RIPPER_CHAIR) col = '#22d3ee';
+      else if (t === TILES.SHOP_KIOSK) col = '#fbbf24';
+      else if (t === TILES.FIXER_TERM) col = '#f472b6';
+      else if (t === TILES.TINKER_BENCH) col = '#34d399';
+      else if (!getTileInfo(t).walkable) col = vis ? '#475569' : '#253145';
+      else col = vis ? '#1e293b' : '#121826';
+
+      ctx.fillStyle = col;
+      ctx.fillRect(Math.floor(x * cw), Math.floor(y * ch), Math.ceil(cw), Math.ceil(ch));
+    }
+  }
+
+  for (const en of sec.enemies) {
+    if (en.hp <= 0) continue;
+    const vis = sec.visible[en.y * sec.width + en.x] === 1 || en.isAlly || game.player.statuses.ping > 0;
+    if (!vis) continue;
+    ctx.fillStyle = en.isAlly ? '#34d399' : en.isBoss ? '#fbbf24' : '#f43f5e';
+    ctx.fillRect(Math.floor(en.x * cw) - 1, Math.floor(en.y * ch) - 1, Math.ceil(cw) + 2, Math.ceil(ch) + 2);
+  }
+
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(Math.floor(game.player.x * cw) - 1, Math.floor(game.player.y * ch) - 1, Math.ceil(cw) + 2, Math.ceil(ch) + 2);
+}

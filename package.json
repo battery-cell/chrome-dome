@@ -1,0 +1,65 @@
+{
+  "name": "chrome-sprawl",
+  "version": "1.0.0",
+  "type": "module",
+  "main": "electron/main.cjs",
+  "author": "CHROME // SPRAWL",
+  "description": "CHROME // SPRAWL - A Cyberpunk Tactical Roguelike RPG inspired by Caves of Qud",
+  "scripts": {
+    "start": "electron .",
+    "start:web": "python3 -m http.server 8080",
+    "icons": "node scripts/generate-icons.mjs",
+    "build:linux": "electron-builder --linux",
+    "build:mac": "electron-builder --mac",
+    "build:win": "electron-builder --win",
+    "build:all": "electron-builder -mwl",
+    "test": "node tests/simulate.test.mjs"
+  },
+  "build": {
+    "appId": "com.chromesprawl.game",
+    "productName": "CHROME SPRAWL",
+    "directories": {
+      "buildResources": "build",
+      "output": "dist"
+    },
+    "files": [
+      "index.html",
+      "styles.css",
+      "src/**/*",
+      "electron/**/*",
+      "build/icon.png",
+      "build/icon.ico"
+    ],
+    "linux": {
+      "target": [
+        "AppImage",
+        "tar.gz"
+      ],
+      "icon": "build/icon.png",
+      "category": "Game"
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "icon": "build/icon.png",
+      "category": "public.app-category.role-playing-games"
+    },
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
+  },
+  "devDependencies": {
+    "electron": "^45.6.0",
+    "electron-builder": "^26.18.0"
+  }
+}
