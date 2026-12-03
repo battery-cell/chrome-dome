@@ -431,6 +431,12 @@ export class CanvasRenderer {
     } else {
       this.shake = 0;
     }
+    // Subtle rhythmic elevator traction vibration while waiting inside the moving cab!
+    const elevState = game.elevatorState || null;
+    if (elevState && elevState.phase === 'traveling') {
+      shakeX += Math.sin(timeSec * 46) * 0.75;
+      shakeY += Math.cos(timeSec * 58) * 1.05;
+    }
 
     ctx.fillStyle = '#070a11';
     ctx.fillRect(0, 0, this.viewW, this.viewH);
@@ -465,7 +471,11 @@ export class CanvasRenderer {
           w: tileAt(x - 1, y),
           e: tileAt(x + 1, y),
         };
-        drawTile(ctx, t, px, py, ts, biome, timeSec, neighbors, x, y);
+        const tileMeta =
+          t === TILES.ELEVATOR_DOOR && elevState && elevState.cabBounds && x === elevState.cabBounds.doorX && y === elevState.cabBounds.doorY
+            ? { doorOpen: elevState.doorOpenAmount }
+            : null;
+        drawTile(ctx, t, px, py, ts, biome, timeSec, neighbors, x, y, tileMeta);
 
         if (!vis) {
           ctx.fillStyle = 'rgba(7, 11, 20, 0.56)';
@@ -473,6 +483,7 @@ export class CanvasRenderer {
         } else {
           if (t === TILES.TERMINAL) interactiveTags.push({ x, y, text: 'HACK [E]', color: '#34d399' });
           else if (t === TILES.CHEST) interactiveTags.push({ x, y, text: 'LOOT [E]', color: '#fbbf24' });
+          else if (t === TILES.ELEVATOR_PANEL) interactiveTags.push({ x, y, text: 'FLOORS [E]', color: '#22d3ee' });
           else if (t === TILES.STAIRS_DOWN) interactiveTags.push({ x, y, text: sec.depth === 1 ? (sec.biomeId === 'hub' ? 'UNDERCITY [E]' : 'BREACH [E]') : 'ASCEND [E]', color: '#22d3ee' });
           else if (t === TILES.STAIRS_UP) interactiveTags.push({ x, y, text: sec.depth === 2 ? 'STREET [E]' : 'DOWN [E]', color: '#34d399' });
           else if (t === TILES.TRANSIT_PAD && !sec.safe) interactiveTags.push({ x, y, text: 'MAP', color: '#22d3ee' });
@@ -659,7 +670,46 @@ export class CanvasRenderer {
 
     // 11. Combat Animations: Muzzle Flashes, Projectiles, Beams, Crescent Slashes, Shockwaves, Pixel Particles, Floating Numbers!
     this.renderEffects(ctx, dt, ts);
+
+    // 11b. Live Elevator Shaft Motion Streaks (drawn around the sealed elevator cab while riding!)
+    if (elevState && elevState.phase === 'traveling' && elevState.cabBounds) {
+      const cb = elevState.cabBounds;
+      const shaftX = (cb.minX - 1) * ts;
+      const shaftY = (cb.minY - 1) * ts;
+      const shaftW = (cb.maxX - cb.minX + 3) * ts;
+      const shaftH = (cb.maxY - cb.minY + 3) * ts;
+      const dirSign = elevState.direction === 'up' ? 1 : -1;
+
+      ctx.save();
+      // Dim exterior floor outside the sealed elevator cab so you feel inside the moving shaft
+      ctx.fillStyle = 'rgba(4, 7, 14, 0.72)';
+      ctx.fillRect(this.camX - 40, this.camY - 40, this.viewW + 80, shaftY - (this.camY - 40));
+      ctx.fillRect(this.camX - 40, shaftY + shaftH, this.viewW + 80, (this.camY + this.viewH + 40) - (shaftY + shaftH));
+      ctx.fillRect(this.camX - 40, shaftY, shaftX - (this.camX - 40), shaftH);
+      ctx.fillRect(shaftX + shaftW, shaftY, (this.camX + this.viewW + 40) - (shaftX + shaftW), shaftH);
+
+      // Rushing neon shaft light-strips flying past left & right of the elevator walls!
+      const speedPx = 320;
+      const bandSpacing = 54;
+      const offset = ((timeSec * speedPx * dirSign) % bandSpacing + bandSpacing) % bandSpacing;
+      ctx.fillStyle = biome.accent || '#22d3ee';
+      for (let sy = shaftY - bandSpacing + offset; sy < shaftY + shaftH + bandSpacing; sy += bandSpacing) {
+        ctx.globalAlpha = 0.52;
+        ctx.fillRect(shaftX - 10, sy, 5, 22);
+        ctx.fillRect(shaftX + shaftW + 5, sy, 5, 22);
+        ctx.globalAlpha = 0.16;
+        ctx.fillRect(shaftX - 24, sy + 8, 10, 12);
+        ctx.fillRect(shaftX + shaftW + 14, sy + 8, 10, 12);
+      }
+      ctx.restore();
+    }
+
     ctx.restore();
+
+    // 12. Diegetic On-Screen Elevator Car Indicator HUD while waiting inside the elevator!
+    if (elevState) {
+      this.renderElevatorOverlay(ctx, elevState, timeSec);
+    }
 
     // Subtle Day/Night Atmospheric City Lighting on Street Level (Layer 1)
     if (sec.depth === 1 && game.getCityTime) {
@@ -687,6 +737,96 @@ export class CanvasRenderer {
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, this.viewW, this.viewH);
     }
+  }
+
+  renderElevatorOverlay(ctx, ev, timeSec) {
+    const panelW = Math.min(430, this.viewW - 32);
+    const panelH = 92;
+    const x = Math.round((this.viewW - panelW) / 2);
+    const y = 18;
+
+    ctx.save();
+    // Dark brushed-steel elevator floor display housing
+    ctx.fillStyle = 'rgba(7, 11, 20, 0.94)';
+    ctx.fillRect(x, y, panelW, panelH);
+    ctx.strokeStyle = ev.phase === 'opening' ? '#34d399' : '#22d3ee';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x, y, panelW, panelH);
+
+    // Header: Building name + phase status
+    const dirArrow = ev.direction === 'up' ? '▲' : '▼';
+    const statusText =
+      ev.phase === 'closing'
+        ? 'DOORS CLOSING — STAND CLEAR'
+        : ev.phase === 'traveling'
+        ? `${dirArrow} ${ev.direction === 'up' ? 'ASCENDING' : 'DESCENDING'} SHAFT...`
+        : '★ ARRIVED — DOORS OPENING';
+    ctx.font = '800 11px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#94a3b8';
+    ctx.fillText(ev.buildingName.toUpperCase(), x + 14, y + 17);
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = ev.phase === 'opening' ? '#34d399' : '#22d3ee';
+    ctx.fillText(statusText, x + panelW - 14, y + 17);
+
+    // Horizontal LED Floor Readout Strip (FL-01 | FL-02 | FL-03 | FL-04)
+    const layers = ev.layers || [];
+    const pillCount = Math.max(1, layers.length);
+    const gap = 8;
+    const innerW = panelW - 28;
+    const pillW = Math.floor((innerW - gap * (pillCount - 1)) / pillCount);
+    const pillY = y + 32;
+    const pillH = 30;
+
+    layers.forEach((layer, idx) => {
+      const px = x + 14 + idx * (pillW + gap);
+      const isPassing = layer.depth === ev.currentDisplayDepth;
+      const isTarget = layer.depth === ev.toDepth;
+
+      ctx.fillStyle = isPassing
+        ? 'rgba(34, 211, 238, 0.24)'
+        : isTarget
+        ? 'rgba(251, 191, 36, 0.14)'
+        : 'rgba(15, 23, 42, 0.9)';
+      ctx.fillRect(px, pillY, pillW, pillH);
+
+      ctx.strokeStyle = isPassing
+        ? '#22d3ee'
+        : isTarget
+        ? `rgba(251, 191, 36, ${(0.55 + 0.45 * Math.sin(timeSec * 8)).toFixed(2)})`
+        : '#334155';
+      ctx.lineWidth = isPassing || isTarget ? 2 : 1;
+      ctx.strokeRect(px, pillY, pillW, pillH);
+
+      ctx.font = '800 12px monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = isPassing ? '#ffffff' : isTarget ? '#fbbf24' : '#64748b';
+      ctx.fillText(layer.code, px + pillW / 2, pillY + pillH / 2 + 0.5);
+    });
+
+    // Progress bar + destination subtitle
+    const barX = x + 14;
+    const barY = y + 70;
+    const barW = panelW - 28;
+    const barH = 6;
+    let frac = 0;
+    if (ev.phase === 'closing') frac = 0.14 * Math.min(1, ev.timer / ev.phaseDuration);
+    else if (ev.phase === 'traveling') frac = 0.14 + 0.72 * Math.min(1, ev.timer / ev.phaseDuration);
+    else frac = 0.86 + 0.14 * Math.min(1, ev.timer / ev.phaseDuration);
+
+    ctx.fillStyle = '#0f172a';
+    ctx.fillRect(barX, barY, barW, barH);
+    ctx.fillStyle = ev.phase === 'opening' ? '#34d399' : '#22d3ee';
+    ctx.fillRect(barX, barY, Math.round(barW * frac), barH);
+
+    ctx.font = '700 10px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#cbd5e1';
+    ctx.fillText(`DESTINATION: ${ev.targetLayerName}`, x + panelW / 2, y + 84);
+    ctx.restore();
   }
 
   renderEffects(ctx, dt, ts) {
@@ -957,7 +1097,12 @@ export function renderMinimap(canvas, game) {
       const t = sec.tiles[idx];
       const vis = sec.visible[idx] === 1;
       let col = null;
-      if (t === TILES.STAIRS_DOWN || t === TILES.TRANSIT_PAD) col = '#22d3ee';
+      if (t === TILES.STAIRS_DOWN || t === TILES.TRANSIT_PAD || t === TILES.ELEVATOR_FLOOR || t === TILES.ELEVATOR_PANEL) col = '#22d3ee';
+      else if (t === TILES.ELEVATOR_DOOR) col = '#34d399';
+      else if (t === TILES.ELEVATOR_WALL) col = '#64748b';
+      else if (t === TILES.BUILDING_WALL) col = vis ? '#5b6c88' : '#2c3950';
+      else if (t === TILES.BUILDING_FLOOR) col = vis ? '#28354d' : '#162033';
+      else if (t === TILES.SECURITY_DESK) col = '#38bdf8';
       else if (t === TILES.STREET_GATE) col = '#fbbf24';
       else if (t === TILES.STAIRS_UP) col = '#34d399';
       else if (t === TILES.TERMINAL) col = '#4ade80';

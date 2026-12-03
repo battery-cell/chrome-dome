@@ -417,3 +417,202 @@ export function getNpcById(id) {
 export function getNpcsForSector(wx, wy, depth) {
   return NPC_DEFINITIONS.filter((n) => n.wx === wx && n.wy === wy && n.depth === depth);
 }
+
+// === BUILDING ENTRANCE GUARD PROFILES & PROXIMITY "BUGGER OFF" BARKS ===
+export const GUARD_PROFILES = {
+  hub: {
+    names: ['Guard Briggs', 'Watchman Kowalski', 'Bouncer Rook', 'Sentry Hal'],
+    title: 'Rust Market Lift Guard',
+    factionLabel: 'Rust Market Watch',
+    sprite: 'npc_guard_civic',
+    color: '#38bdf8',
+    bribeBase: 25,
+    warningBarks: [
+      'Oi! Personal space, runner—back up a step!',
+      'Easy there, choom! Don\'t crowd the lift doors—bugger off!',
+      'Whoa, watch the boots! Give me some elbow room, yeah?',
+      'Keep moving or take the lift—quit breathing down my neck!',
+    ],
+    shoveBarks: [
+      'I said back off, runner! Quit shoving up against me!',
+      'Oi, bugger off outta my face before I toss you back to the noodle stall!',
+      'Too close, choom! Step back!',
+    ],
+    clearedBarks: [
+      'Lift\'s clear, runner. Watch yourself in the Undercity.',
+      'All good, choom. Go right on in.',
+    ],
+    greetings: {
+      calm: '"Watching the Undercity Lift House. Step inside and take the cab down to B1 Night-Market if you\'ve got business—just don\'t crowd me at the door."',
+      annoyed: '"Yeah, what do you want? You were practically stepping on my boots two seconds ago. Spit it out or bugger off."',
+      cleared: '"Hey, no hard feelings, runner. Lift cab\'s right through those doors—takes you down to B1 Night-Market and B2 Deep Tunnels."',
+    },
+    intel: [
+      '"The lift inside drops straight down to B1 — The Architect and Null-Pointer open their Night-Market stalls between 20:00 and 06:00."',
+      '"Keep riding down to B2 and you hit the Deep Undercity Tunnels. Unmapped salvage vaults down there, plus rogue drones."',
+      '"Wait inside the cab while the doors shut—old hydraulic shaft takes a few seconds to haul you down."',
+    ],
+    bribeSuccess: '"Heh... alright, appreciate the synth-coffee money, runner. Go on in—I won\'t hassle you at the door."',
+    intimidateSuccess: '"Whoa, alright, alright—didn\'t mean to bark at a wired-up edgerunner. Door\'s all yours."',
+    intimidateFail: '"Ha! Nice chrome, rookie, now bugger off before I call Doc Vex to collect your spare parts."',
+    bluffSuccess: '"Lift maintenance? Fine, go inspect the cab—just don\'t jam the doors again."',
+    bluffFail: '"Sure you\'re city maintenance, and I\'m the CEO of OmniCorp. Bugger off."',
+  },
+  slums: {
+    names: ['Scav Bouncer "Knuckles"', 'Viper Doorman', 'Block Bruiser', 'Chrome-Jaw Sentry', 'Alley Enforcer'],
+    title: 'Megablock Entrance Guard',
+    factionLabel: 'Tower Gang Security',
+    sprite: 'npc_guard_gang',
+    color: '#fb7185',
+    bribeBase: 35,
+    warningBarks: [
+      'Oi! Bugger off, gutter-rat! Private tower!',
+      'Back the hell up! You\'re way too close, choom!',
+      'Piss off! Nobody goes upstairs uninvited!',
+      'Step off the threshold before I peel your optics!',
+      'Hey! Sod off! This block belongs to us!',
+    ],
+    shoveBarks: [
+      'I SAID BUGGER OFF! Get outta my face!',
+      'Touch my jacket again and you\'re flatlined—BACK UP!',
+      'Scram, chrome-rat! Don\'t make me break your jaw!',
+    ],
+    clearedBarks: [
+      'Yeah, yeah, go on inside. Keep your iron holstered in the lobby.',
+      'You\'re cleared for the lift. Don\'t start a mess on my shift.',
+    ],
+    greetings: {
+      calm: '"This megablock\'s locked down, street-rat. Unless you\'ve got business—or Eddies—bugger off back to the plaza."',
+      annoyed: '"You deaf or just stupid?! I told you to bugger off! State your business fast."',
+      cleared: '"Look, you paid your dues—head into the lobby and ride the elevator upstairs. Whatever happens on FL-02 is between you and the boys."',
+    },
+    intel: [
+      '"Got three hostile decks above this lobby: FL-02 Security Mezzanine, FL-03 Hab-Block Gang Deck, and the FL-04 Penthouse at the top."',
+      '"The main lobby lift only goes to floors you\'ve cleared—fight across a floor to the East Express Lift to unlock the next layer up."',
+      '"If you\'re crazy enough to ride up, wait inside the cab till the doors open—the boys upstairs love watching the lift lights."',
+    ],
+    bribeSuccess: '"Now you\'re talking my language. Go on in—I\'ll even punch the override on the FL-02 laser grid for you. Don\'t tell the boss."',
+    intimidateSuccess: '"Tch... alright, psycho, keep your blades sheathed. Go on through—I don\'t get paid enough to die on sidewalk duty."',
+    intimidateFail: '"Pfft! You think that cheap street-chrome scares me? Bugger off before I feed you a shotgun shell!"',
+    bluffSuccess: '"Supply courier? Ugh, fine—head to the lobby lift. Don\'t linger in my face."',
+    bluffFail: '"Delivery? Without a gang tag? Nice try, gonk—now piss off!"',
+  },
+  sewers: {
+    names: ['Conduit Sentry', 'Haz-Guard Vex', 'Sub-Deck Watchman', 'Valve Enforcer'],
+    title: 'Conduit Station Guard',
+    factionLabel: 'Sub-Level Security',
+    sprite: 'npc_guard_gang',
+    color: '#a3e635',
+    bribeBase: 50,
+    warningBarks: [
+      'Step back from the hatch, drifter! Bugger off!',
+      'Restricted conduit station—back away from the doors!',
+      'Oi, too close! Keep your boots off the hazard line!',
+      'Move along, runner. Sod off before you catch a shock-baton!',
+    ],
+    shoveBarks: [
+      'BACK OFF! I told you to bugger off from this entrance!',
+      'Out of my personal space, surface-scum!',
+      'One more step and I\'m tasing your spine—scram!',
+    ],
+    clearedBarks: [
+      'Shaft\'s unlocked for you. Watch the acid leaks on B1.',
+      'Go on into the station. Don\'t fry yourself down there.',
+    ],
+    greetings: {
+      calm: '"Bio-hazard quarantine on the sub-surface server vaults. Turn around and bugger off unless you have clearance."',
+      annoyed: '"You\'re standing right in my respirator vent! Back up and tell me what you want!"',
+      cleared: '"Clearance verified. Elevator cab\'s inside the lobby—takes you down to B1 Conduit Vaults, B2 Server Core, and B3 Abyssal Crypt."',
+    },
+    intel: [
+      '"Three subterranean layers beneath this station: B1 Coolant Vaults, B2 Flooded Server Core, and B3 Abyssal Data-Crypt."',
+      '"Watch the conductive water pools down there—one EMP blast arcs across the whole room."',
+      '"Net-Witches and Rogue AIs nest below. Bring EMP or a Cyberdeck."',
+    ],
+    bribeSuccess: '"Eddies clear any quarantine, huh? Fine—head inside, and I\'ll kill the security lasers on B1 for you."',
+    intimidateSuccess: '"Alright, alright! You look meaner than the bots down there. Step inside—just leave me out of it."',
+    intimidateFail: '"Save the tough-guy act for the scavs. Bugger off before I call a sweep drone."',
+    bluffSuccess: '"Coolant grid tech? Finally—the pumps on B1 have been screaming all night. Go right in."',
+    bluffFail: '"That badge code expired three months ago. Get lost before I log your biometrics."',
+  },
+  foundry: {
+    names: ['OmniCorp Gate-Officer', 'Foundry Sec-Trooper', 'Armored Guard Unit', 'OmniCorp Enforcer'],
+    title: 'OmniCorp HQ Security Guard',
+    factionLabel: 'OmniCorp Security Division',
+    sprite: 'npc_guard_corp',
+    color: '#fbbf24',
+    bribeBase: 75,
+    warningBarks: [
+      'HALT, citizen! Step away from OmniCorp property—bugger off!',
+      'You are violating the HQ perimeter! Back up immediately!',
+      'Too close, gutter-trash! Remove yourself from this entrance!',
+      'Unauthorized proximity detected. Move along or be detained!',
+    ],
+    shoveBarks: [
+      'STEP BACK! I warned you—bugger off from OmniCorp HQ!',
+      'Physical perimeter breach! Back away from the lobby doors!',
+      'Back off, street-scum, before I request lethal authorization!',
+    ],
+    clearedBarks: [
+      'Contractor pass acknowledged. Proceed to the lobby elevator.',
+      'Move along to the lift, contractor. Keep your weapons concealed.',
+    ],
+    greetings: {
+      calm: '"OmniCorp Industrial Foundry HQ. Armored perimeter—civilians are ordered to keep clear. State your clearance or bugger off."',
+      annoyed: '"You are dangerously close to an armed corporate officer. Step back and state your business."',
+      cleared: '"Your temporary entry is logged. Proceed through the lobby to the armored freight elevator."',
+    },
+    intel: [
+      '"Fair warning, freelance: every trooper upstairs wears AV 9–12 ceramic plating. Street pistols bounce right off."',
+      '"Three upper decks: FL-02 Assembly & Security, FL-03 Munitions Wing, and FL-04 Overseer Penthouse."',
+      '"Slot AP Sabot Cores or carry Acid/EMP canisters before stepping out of that elevator on FL-02."',
+    ],
+    bribeSuccess: '"...Discreet. I appreciate professionalism. I\'ve disabled the FL-02 laser checkpoints and flagged you as an auditor. Move along."',
+    intimidateSuccess: '"Heavy military-grade cyberware detected... Understood. I won\'t obstruct you at the lobby door—command upstairs can deal with you."',
+    intimidateFail: '"Amusing. My riot armor is rated AV 11. Bugger off before I file a termination report."',
+    bluffSuccess: '"Corporate Logistics Audit? Credentials check out... barely. Head to the lobby lift."',
+    bluffFail: '"Spoofed OmniCorp handshake detected! Scramble out of here before I alert dispatch!"',
+  },
+  spire: {
+    names: ['Spire Sentinel', 'Citadel Praetorian', 'Apex Gate-Guard', 'OmniCorp Elite Guard'],
+    title: 'Spire Citadel Security',
+    factionLabel: 'Apex Citadel Command',
+    sprite: 'npc_guard_corp',
+    color: '#22d3ee',
+    bribeBase: 100,
+    warningBarks: [
+      'BACK OFF, plebeian! Trespassing on Spire grounds is a Class-A felony!',
+      'You\'re breathing on titanium carapace. Bugger off immediately!',
+      'Clear the Spire entrance! One more step and you leave in a bag!',
+      'Perimeter violation! Sod off back to the slums, runner!',
+    ],
+    shoveBarks: [
+      'I SAID BACK OFF! Get away from the Spire Citadel doors!',
+      'Step back before I paint the marble with your chrome—BUGGER OFF!',
+      'Final warning, mercenary! Clear my personal space!',
+    ],
+    clearedBarks: [
+      'Executive clearance recognized. The Spire lift awaits inside.',
+      'Pass granted. May the Archon show more mercy than I would.',
+    ],
+    greetings: {
+      calm: '"THE SPIRE — OmniCorp Executive Citadel. Unless you carry Executive Authorization, turn around and bugger off."',
+      annoyed: '"Crowding a Spire Praetorian is a bold way to end your career. Explain yourself."',
+      cleared: '"You have lobby clearance. Ride the Spire Express inside—FL-02 Security Deck, FL-03 Executive Atrium, FL-04 Apex Crown."',
+    },
+    intel: [
+      '"Spire forces carry AV 10–14 titanium plating and hard-light shields. Unprepared runners die the second the elevator doors open."',
+      '"The Spire rises through FL-02 Security Deck, FL-03 Executive Atrium, and FL-04 Apex Crown Penthouse."',
+      '"If you\'re here for the Apex Archon... make sure you\'ve visited all four city Ripperdocs first."',
+    ],
+    bribeSuccess: '"Hmph. Even Praetorians have off-ledger accounts. Lobby\'s open, and I\'ve cycled down the FL-02 laser grid. Good luck—you\'ll need it."',
+    intimidateSuccess: '"...Scan confirms Apex-tier combat implants. I\'m stepping aside. Let the Security Deck handle you."',
+    intimidateFail: '"Pathetic. You wouldn\'t survive ten seconds on FL-02. Bugger off while you still have lungs."',
+    bluffSuccess: '"Executive Security Consultant... encrypted token verified. Proceed to the lobby elevator."',
+    bluffFail: '"Black-ICE counter-intrusion flagged your spoofed token! Bugger off before I summon a gunship!"',
+  },
+};
+
+export function getGuardProfile(biomeId) {
+  return GUARD_PROFILES[biomeId] || GUARD_PROFILES.slums;
+}

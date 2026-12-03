@@ -6,6 +6,9 @@ import { getPlayerSprite32 } from './playerSprite.js';
 import { getItemSpriteCanvas } from './itemSprites.js';
 import {
   getFloorTexture,
+  getBuildingFloorTexture,
+  getBuildingWallTopTexture,
+  getBuildingWallFaceTexture,
   getWallTopTexture,
   getWallFaceTexture,
   getDoorTexture,
@@ -14,7 +17,7 @@ import {
 } from './textures.js';
 
 function isWallTile(t) {
-  return t === TILES.WALL || t === TILES.WALL_NEON;
+  return t === TILES.WALL || t === TILES.WALL_NEON || t === TILES.BUILDING_WALL || t === TILES.ELEVATOR_WALL;
 }
 
 function drawCanvasPixelPerfect(ctx, img, px, py, w, h) {
@@ -32,16 +35,17 @@ function drawSpritePixelPerfect(ctx, spriteKey, px, py, size, pad = 0) {
   return drawCanvasPixelPerfect(ctx, spr, px + pad, py + pad, size - pad * 2, size - pad * 2);
 }
 
-export function drawTile(ctx, tileId, px, py, size, biome, timeSec, neighbors = null, tx = 0, ty = 0) {
+export function drawTile(ctx, tileId, px, py, size, biome, timeSec, neighbors = null, tx = 0, ty = 0, tileMeta = null) {
   const s = size;
   const cx = px + s / 2;
   const cy = py + s / 2;
   const variant = getTileVariant(tx, ty);
   const biomeId = biome.id || 'slums';
 
-  // 1. Textured Biome Floor (drawn beneath all non-wall tiles!)
+  // 1. Textured Biome Floor (or Polished Interior Building Floor beneath indoor tiles!)
   if (!isWallTile(tileId)) {
-    const floorTex = getFloorTexture(biomeId, variant);
+    const isInterior = tileId === TILES.BUILDING_FLOOR || tileId === TILES.SECURITY_DESK || tileId === TILES.ELEVATOR_PANEL;
+    const floorTex = isInterior ? getBuildingFloorTexture(biomeId, variant) : getFloorTexture(biomeId, variant);
     if (!drawCanvasPixelPerfect(ctx, floorTex, px, py, s, s)) {
       ctx.fillStyle = biome.floorColor || '#131924';
       ctx.fillRect(px, py, s, s);
@@ -64,7 +68,170 @@ export function drawTile(ctx, tileId, px, py, size, biome, timeSec, neighbors = 
 
   switch (tileId) {
     case TILES.FLOOR:
+    case TILES.BUILDING_FLOOR:
       break;
+
+    case TILES.BUILDING_WALL: {
+      const openS = neighbors ? !isWallTile(neighbors.s) : true;
+      const openN = neighbors ? !isWallTile(neighbors.n) : false;
+      const openW = neighbors ? !isWallTile(neighbors.w) : false;
+      const openE = neighbors ? !isWallTile(neighbors.e) : false;
+      const faceH = openS ? Math.round(s * 0.42) : 0;
+      const capH = s - faceH;
+
+      drawCanvasPixelPerfect(ctx, getBuildingWallTopTexture(biomeId, variant), px, py, s, capH);
+      if (openS) {
+        drawCanvasPixelPerfect(ctx, getBuildingWallFaceTexture(biomeId, variant), px, py + capH, s, faceH);
+      }
+
+      // Crisp metallic roofline bevel along exposed edges
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.42)';
+      if (openN) ctx.fillRect(px, py, s, 2);
+      if (openW) ctx.fillRect(px, py, 2, capH);
+      if (openE) ctx.fillRect(px + s - 2, py, 2, capH);
+      break;
+    }
+
+    case TILES.ELEVATOR_WALL: {
+      const openS = neighbors ? !isWallTile(neighbors.s) : true;
+      const faceH = openS ? Math.round(s * 0.34) : 0;
+      const capH = s - faceH;
+      // Heavy brushed-steel elevator shaft casing
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(px, py, s, capH);
+      ctx.fillStyle = '#334155';
+      ctx.fillRect(px + 2, py + 2, s - 4, Math.max(2, capH - 4));
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(px + 1, py + 1, s - 2, Math.max(2, capH - 2));
+      // Cyan shaft guide rail dot
+      ctx.fillStyle = '#22d3ee';
+      ctx.fillRect(px + Math.round(s * 0.44), py + Math.round(capH * 0.4), Math.max(3, Math.round(s * 0.12)), 2);
+
+      if (openS) {
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(px, py + capH, s, faceH);
+        ctx.fillStyle = '#475569';
+        ctx.fillRect(px, py + capH, s, 2);
+        // Subtle hazard stripe trim on shaft exterior
+        ctx.fillStyle = '#fbbf24';
+        ctx.fillRect(px + 3, py + capH + Math.max(2, faceH - 4), s - 6, 2);
+      }
+      break;
+    }
+
+    case TILES.ELEVATOR_FLOOR: {
+      // Brushed steel diamond-plate elevator cab interior floor with soft overhead LED trim!
+      ctx.fillStyle = '#152030';
+      ctx.fillRect(px, py, s, s);
+      ctx.fillStyle = '#1d2d44';
+      ctx.fillRect(px + 1, py + 1, s - 2, s - 2);
+      // Anti-slip diamond-plate studs
+      ctx.fillStyle = '#2d4363';
+      const step = Math.max(6, Math.round(s / 4));
+      for (let sy = 4; sy < s - 3; sy += step) {
+        for (let sx = 4; sx < s - 3; sx += step) {
+          ctx.fillRect(px + sx, py + sy, 2, 2);
+        }
+      }
+      // Subtle cyan interior LED strip along shaft wall borders
+      ctx.fillStyle = 'rgba(34, 211, 238, 0.45)';
+      if (neighbors?.n === TILES.ELEVATOR_WALL) ctx.fillRect(px, py, s, 2);
+      if (neighbors?.s === TILES.ELEVATOR_WALL) ctx.fillRect(px, py + s - 2, s, 2);
+      if (neighbors?.w === TILES.ELEVATOR_WALL) ctx.fillRect(px, py, 2, s);
+      if (neighbors?.e === TILES.ELEVATOR_WALL) ctx.fillRect(px + s - 2, py, 2, s);
+      break;
+    }
+
+    case TILES.ELEVATOR_DOOR: {
+      // Animated sliding double steel elevator doors (doorOpen: 1.0 = open, 0.0 = closed)
+      const doorOpen = tileMeta && Number.isFinite(tileMeta.doorOpen) ? tileMeta.doorOpen : 1.0;
+      const isHoriz = neighbors && (neighbors.w === TILES.ELEVATOR_WALL || neighbors.e === TILES.ELEVATOR_WALL);
+      // Threshold track
+      ctx.fillStyle = '#0b121e';
+      ctx.fillRect(px, py, s, s);
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(px + 2, py + 2, s - 4, s - 4);
+      // Yellow safety threshold line
+      ctx.fillStyle = 'rgba(251, 191, 36, 0.55)';
+      if (isHoriz) {
+        ctx.fillRect(px + 2, cy - 1, s - 4, 2);
+      } else {
+        ctx.fillRect(cx - 1, py + 2, 2, s - 4);
+      }
+
+      // Sliding steel leaves (retract outward as doorOpen goes 0 -> 1!)
+      const leafFrac = 0.5 * (1 - doorOpen * 0.84);
+      if (isHoriz) {
+        const lw = Math.max(3, Math.round(s * leafFrac));
+        // Left & right sliding steel leaves
+        ctx.fillStyle = '#475569';
+        ctx.fillRect(px, py + 2, lw, s - 4);
+        ctx.fillRect(px + s - lw, py + 2, lw, s - 4);
+        ctx.fillStyle = '#64748b';
+        ctx.fillRect(px + 1, py + 4, Math.max(1, lw - 2), s - 8);
+        ctx.fillRect(px + s - lw + 1, py + 4, Math.max(1, lw - 2), s - 8);
+        // Glowing status seam LED (green = open, amber/red = sealed/moving!)
+        ctx.fillStyle = doorOpen > 0.7 ? '#34d399' : '#fbbf24';
+        ctx.fillRect(px + lw - 2, py + 4, 2, s - 8);
+        ctx.fillRect(px + s - lw, py + 4, 2, s - 8);
+      } else {
+        const lh = Math.max(3, Math.round(s * leafFrac));
+        // Top & bottom sliding steel leaves
+        ctx.fillStyle = '#475569';
+        ctx.fillRect(px + 2, py, s - 4, lh);
+        ctx.fillRect(px + 2, py + s - lh, s - 4, lh);
+        ctx.fillStyle = '#64748b';
+        ctx.fillRect(px + 4, py + 1, s - 8, Math.max(1, lh - 2));
+        ctx.fillRect(px + 4, py + s - lh + 1, s - 8, Math.max(1, lh - 2));
+        ctx.fillStyle = doorOpen > 0.7 ? '#34d399' : '#fbbf24';
+        ctx.fillRect(px + 4, py + lh - 2, s - 8, 2);
+        ctx.fillRect(px + 4, py + s - lh, s - 8, 2);
+      }
+      break;
+    }
+
+    case TILES.ELEVATOR_PANEL: {
+      // Wall-mounted Elevator Floor Selector Console with glowing floor buttons!
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(px, py, s, s);
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(px + 4, py + 3, s - 8, s - 6);
+      ctx.strokeStyle = '#22d3ee';
+      ctx.lineWidth = 1.8;
+      ctx.strokeRect(px + 4, py + 3, s - 8, s - 6);
+      // Glowing floor buttons matrix
+      const pulse = 0.65 + 0.35 * Math.sin(timeSec * 5);
+      ctx.fillStyle = `rgba(34, 211, 238, ${pulse.toFixed(2)})`;
+      ctx.fillRect(px + 8, py + 7, s - 16, 4);
+      ctx.fillStyle = '#fbbf24';
+      ctx.fillRect(px + 9, py + 14, 4, 4);
+      ctx.fillStyle = '#34d399';
+      ctx.fillRect(px + s - 13, py + 14, 4, 4);
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(px + 9, py + 21, 4, 4);
+      ctx.fillStyle = '#f472b6';
+      ctx.fillRect(px + s - 13, py + 21, 4, 4);
+      break;
+    }
+
+    case TILES.SECURITY_DESK: {
+      // Building Lobby Security / Reception Desk with dual glowing monitors
+      ctx.fillStyle = '#1e293b';
+      ctx.fillRect(px + 2, py + 4, s - 4, s - 8);
+      ctx.fillStyle = '#334155';
+      ctx.fillRect(px + 3, py + 5, s - 6, s - 11);
+      ctx.fillStyle = biome.accent || '#22d3ee';
+      ctx.fillRect(px + 3, py + 5, s - 6, 2);
+      // Dual cyan security monitors on counter
+      ctx.fillStyle = '#082f49';
+      ctx.fillRect(px + 6, py + 10, 9, 6);
+      ctx.fillRect(px + s - 15, py + 10, 9, 6);
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillRect(px + 7, py + 11, 7, 4);
+      ctx.fillRect(px + s - 14, py + 11, 7, 4);
+      break;
+    }
 
     case TILES.WALL:
     case TILES.WALL_NEON: {
@@ -523,9 +690,11 @@ export function drawNpcSprite(ctx, npc, px, py, size, timeSec = 0) {
     drawSpritePixelPerfect(ctx, 'npc_citizen', px, py - 2 + bob, size, 0);
   }
 
-  // Crisp floating Name + Open/Closed status badge above NPC
+  // Crisp floating Name + Open/Closed (or Guard Security) status badge above NPC
   const tagText =
-    npc.role === 'citizen'
+    npc.isGuard
+      ? `${npc.name.split(' ')[0]} ${npc.cleared ? '✓' : '🛡'}`
+      : npc.role === 'citizen'
       ? npc.name
       : `${npc.name.split(' ')[0]} ${npc.openForBusiness ? '●' : '○'}`;
   ctx.font = '800 9.5px Inter, system-ui, sans-serif';
@@ -535,11 +704,52 @@ export function drawNpcSprite(ctx, npc, px, py, size, timeSec = 0) {
   const tagY = py - 7;
   ctx.fillStyle = 'rgba(7, 11, 20, 0.9)';
   ctx.fillRect(cx - tw / 2, tagY - 6, tw, 12);
-  ctx.strokeStyle = npc.openForBusiness ? col : '#475569';
+  ctx.strokeStyle = npc.isGuard ? (npc.cleared ? '#34d399' : col) : npc.openForBusiness ? col : '#475569';
   ctx.lineWidth = 1;
   ctx.strokeRect(cx - tw / 2, tagY - 6, tw, 12);
-  ctx.fillStyle = npc.openForBusiness ? col : '#94a3b8';
+  ctx.fillStyle = npc.isGuard ? (npc.cleared ? '#34d399' : col) : npc.openForBusiness ? col : '#94a3b8';
   ctx.fillText(tagText, cx, tagY + 0.5);
+
+  // Live On-Canvas Speech Bubble when Guard tells player to bugger off (or reacts!)
+  if (npc.speechText && (npc.speechTimer || 0) > 0) {
+    const fade = Math.min(1, npc.speechTimer * 1.4);
+    ctx.save();
+    ctx.globalAlpha = fade;
+    ctx.font = '700 11px Inter, system-ui, sans-serif';
+    const maxBubbleW = 230;
+    const text = npc.speechText.length > 48 ? `${npc.speechText.slice(0, 47)}…` : npc.speechText;
+    const bw = Math.min(maxBubbleW, ctx.measureText(text).width + 18);
+    const bh = 22;
+    const bx = cx - bw / 2;
+    const by = tagY - bh - 10;
+
+    ctx.fillStyle = 'rgba(8, 12, 22, 0.96)';
+    ctx.fillRect(bx, by, bw, bh);
+    ctx.strokeStyle = npc.cleared ? '#34d399' : col;
+    ctx.lineWidth = 1.6;
+    ctx.strokeRect(bx, by, bw, bh);
+
+    // Speech pointer triangle
+    ctx.fillStyle = 'rgba(8, 12, 22, 0.96)';
+    ctx.beginPath();
+    ctx.moveTo(cx - 5, by + bh);
+    ctx.lineTo(cx + 5, by + bh);
+    ctx.lineTo(cx, by + bh + 5);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = npc.cleared ? '#34d399' : col;
+    ctx.beginPath();
+    ctx.moveTo(cx - 5, by + bh);
+    ctx.lineTo(cx, by + bh + 5);
+    ctx.lineTo(cx + 5, by + bh);
+    ctx.stroke();
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, cx, by + bh / 2 + 0.5);
+    ctx.restore();
+  }
 
   ctx.restore();
 }

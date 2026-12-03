@@ -28,6 +28,13 @@ export const TILES = {
   RUBBLE: 24,
   STREET_GATE: 25,   // Seamless N/S/E/W city district crosswalk border
   NOODLE_BAR: 26,    // Neon Noodle Bar counter
+  BUILDING_WALL: 27, // Heavy architectural building exterior facade wall
+  BUILDING_FLOOR: 28,// Polished building interior lobby / suite floor
+  ELEVATOR_WALL: 29, // Reinforced steel elevator shaft casing
+  ELEVATOR_FLOOR: 30,// Diamond-plate elevator cab interior floor
+  ELEVATOR_DOOR: 31, // Animated sliding double elevator doors
+  ELEVATOR_PANEL: 32,// Wall-mounted floor selector console inside/by cab
+  SECURITY_DESK: 33, // Building lobby security / reception counter
 };
 
 export const TILE_INFO = {
@@ -58,6 +65,13 @@ export const TILE_INFO = {
   [TILES.FIXER_TERM]: { name: 'Fixer Mission & Bounty Board (E)', walkable: false, opaque: false, interact: 'contracts' },
   [TILES.TINKER_BENCH]: { name: 'Gunsmith & Weapon Mod Counter (E)', walkable: false, opaque: false, interact: 'shop' },
   [TILES.RUBBLE]: { name: 'Shattered Debris', walkable: true, opaque: false, cost: 1.2 },
+  [TILES.BUILDING_WALL]: { name: 'Megablock Exterior Wall', walkable: false, opaque: true, destructible: false },
+  [TILES.BUILDING_FLOOR]: { name: 'Building Interior Floor', walkable: true, opaque: false, cost: 1.0 },
+  [TILES.ELEVATOR_WALL]: { name: 'Armored Elevator Shaft', walkable: false, opaque: true, destructible: false },
+  [TILES.ELEVATOR_FLOOR]: { name: 'Elevator Cab Floor (E — Select Layer)', walkable: true, opaque: false, cost: 1.0, interact: 'elevator' },
+  [TILES.ELEVATOR_DOOR]: { name: 'Sliding Elevator Doors', walkable: true, opaque: false, cost: 1.0, isElevatorDoor: true },
+  [TILES.ELEVATOR_PANEL]: { name: 'Elevator Floor Selector Panel (E)', walkable: false, opaque: false, interact: 'elevator' },
+  [TILES.SECURITY_DESK]: { name: 'Building Security Desk', walkable: false, opaque: false },
 };
 
 export function getTileInfo(tileId) {

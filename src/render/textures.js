@@ -434,3 +434,125 @@ export function getLiquidTexture(kind, frame = 0) {
 export function getTileVariant(x, y) {
   return (Math.imul(x, 73856093) ^ Math.imul(y, 19349663)) & 3;
 }
+
+// === ARCHITECTURAL BUILDING INTERIOR FLOOR TEXTURE (distinct polished lobby / suite tiling) ===
+export function getBuildingFloorTexture(biomeId, variant = 0) {
+  const key = `bfloor_${biomeId}_${variant}`;
+  if (textureCache.has(key)) return textureCache.get(key);
+  const c = makeCanvas(16, 16);
+  if (!c) return null;
+  const ctx = c.getContext('2d');
+  const p = getPal(biomeId);
+
+  // Polished darker interior terrazzo/slate with subtle accent trim so indoors clearly contrasts outdoors!
+  const base = biomeId === 'spire' ? '#162138' : biomeId === 'foundry' ? '#201b16' : biomeId === 'sewers' ? '#142019' : biomeId === 'hub' ? '#1a2524' : '#1b1729';
+  const tile = biomeId === 'spire' ? '#1d2d4a' : biomeId === 'foundry' ? '#29221c' : biomeId === 'sewers' ? '#1b2b22' : biomeId === 'hub' ? '#21302e' : '#231e36';
+  const seam = '#0a0d14';
+
+  ctx.fillStyle = base;
+  ctx.fillRect(0, 0, 16, 16);
+  ctx.fillStyle = tile;
+  ctx.fillRect(1, 1, 14, 14);
+  ctx.fillStyle = seam;
+  ctx.fillRect(0, 0, 16, 1);
+  ctx.fillRect(0, 0, 1, 16);
+
+  // Subtle diagonal terrazzo sheen
+  ctx.fillStyle = 'rgba(255,255,255,0.045)';
+  ctx.fillRect(2, 2, 12, 1);
+  ctx.fillRect(2, 2, 1, 12);
+  if (variant === 1) {
+    ctx.fillStyle = p.wallAccent;
+    ctx.globalAlpha = 0.16;
+    ctx.fillRect(13, 13, 2, 2);
+    ctx.globalAlpha = 1;
+  } else if (variant === 2) {
+    ctx.fillStyle = 'rgba(255,255,255,0.035)';
+    ctx.fillRect(5, 5, 6, 6);
+  }
+
+  textureCache.set(key, c);
+  return c;
+}
+
+// === ARCHITECTURAL BUILDING EXTERIOR ROOF/WALL CAP ===
+export function getBuildingWallTopTexture(biomeId, variant = 0) {
+  const key = `bwtop_${biomeId}_${variant}`;
+  if (textureCache.has(key)) return textureCache.get(key);
+  const c = makeCanvas(16, 16);
+  if (!c) return null;
+  const ctx = c.getContext('2d');
+  const p = getPal(biomeId);
+
+  // Heavy dark architectural steel/concrete roof parapet with structural beams
+  ctx.fillStyle = '#182030';
+  ctx.fillRect(0, 0, 16, 16);
+  ctx.fillStyle = p.wallTopLo;
+  ctx.fillRect(1, 1, 14, 14);
+  ctx.fillStyle = p.wallTop;
+  ctx.fillRect(2, 2, 12, 12);
+
+  // Structural steel cross-ribbing & corner bolts
+  ctx.fillStyle = '#0c111b';
+  ctx.fillRect(0, 15, 16, 1);
+  ctx.fillRect(15, 0, 1, 16);
+  ctx.fillRect(2, 8, 12, 1);
+  ctx.fillStyle = p.wallTopHi;
+  ctx.fillRect(1, 1, 14, 1);
+  ctx.fillRect(2, 2, 1, 1);
+  ctx.fillRect(13, 2, 1, 1);
+
+  if (variant === 1) {
+    // Rooftop HVAC vent louver
+    ctx.fillStyle = '#090d14';
+    ctx.fillRect(4, 4, 8, 3);
+    ctx.fillStyle = p.wallTopHi;
+    ctx.fillRect(5, 5, 6, 1);
+  } else if (variant === 2) {
+    // Subtle neon architectural trim strip
+    ctx.fillStyle = p.wallAccent;
+    ctx.globalAlpha = 0.55;
+    ctx.fillRect(3, 12, 10, 1);
+    ctx.globalAlpha = 1;
+  }
+
+  textureCache.set(key, c);
+  return c;
+}
+
+// === ARCHITECTURAL BUILDING SOUTH-FACING FACADE (multi-story cladding + lit slit windows!) ===
+export function getBuildingWallFaceTexture(biomeId, variant = 0) {
+  const key = `bwface_${biomeId}_${variant}`;
+  if (textureCache.has(key)) return textureCache.get(key);
+  const c = makeCanvas(16, 8);
+  if (!c) return null;
+  const ctx = c.getContext('2d');
+  const p = getPal(biomeId);
+
+  ctx.fillStyle = '#101724';
+  ctx.fillRect(0, 0, 16, 8);
+  // Crisp roof cornice overhang highlight
+  ctx.fillStyle = p.wallTopHi;
+  ctx.fillRect(0, 0, 16, 1);
+  // Architectural vertical facade pilasters
+  ctx.fillStyle = p.wallFace;
+  ctx.fillRect(1, 1, 14, 6);
+  ctx.fillStyle = '#090d16';
+  ctx.fillRect(0, 1, 1, 7);
+  ctx.fillRect(7, 1, 2, 6);
+  ctx.fillRect(15, 1, 1, 7);
+  ctx.fillRect(0, 7, 16, 1);
+
+  // Recessed glowing facade window slits!
+  ctx.fillStyle = variant === 2 ? p.led : p.wallAccent;
+  ctx.globalAlpha = 0.72;
+  ctx.fillRect(2, 3, 4, 2);
+  ctx.fillRect(10, 3, 4, 2);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = '#e2e8f0';
+  ctx.fillRect(3, 3, 2, 1);
+  ctx.fillRect(11, 3, 2, 1);
+
+  textureCache.set(key, c);
+  return c;
+}

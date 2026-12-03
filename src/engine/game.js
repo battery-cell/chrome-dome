@@ -21,8 +21,8 @@ import {
 import { ALLY_DRONES } from '../data/enemies.js';
 import { FACTIONS, areFactionsHostile } from '../data/factions.js';
 import { ARCHETYPES, PERKS, SKILLS } from '../data/classes.js';
-import { BIOMES, WORLD_WIDTH, WORLD_HEIGHT, createWorldMap, generateContracts, generateRepeatableContract } from '../data/world.js';
-import { NPC_DEFINITIONS, getNpcById, getNpcScheduleEntry, formatCityTime } from '../data/npcs.js';
+import { BIOMES, WORLD_WIDTH, WORLD_HEIGHT, createWorldMap, generateContracts, generateRepeatableContract, getBuildingProfile, getLayerName } from '../data/world.js';
+import { NPC_DEFINITIONS, getNpcById, getNpcScheduleEntry, formatCityTime, getGuardProfile } from '../data/npcs.js';
 import { TILES, getTileInfo } from '../world/tiles.js';
 import {
   generateSector,
@@ -46,7 +46,12 @@ export class Game {
     this.worldTime = 0;
     this.cityMinutes = options.startMinutes ?? 9 * 60; // Day 1, 09:00 Morning
     this.activeNpcId = null;
+    this.activeGuardUid = null;
     this.activeVendorId = null;
+    this.activeElevatorId = null;
+    this.elevatorState = null; // Live wait-inside-cab state machine
+    this.unlockedFloors = {}; // "wx,wy" -> max unlocked depth (default 2)
+    this.buildingBribed = {}; // "wx,wy" -> true when entrance guard bribed (disables FL-02 lasers)
     this.gameOver = false;
     this.victory = false;
     this.log = [];
@@ -413,7 +418,7 @@ export class Game {
     return this.sectors[sectorKey(this.currentWx, this.currentWy, this.currentDepth)];
   }
 
-  enterSector(wx, wy, depth, spawnAt = 'entry') {
+  enterSector(wx, wy, depth, spawnAt = 'entry', options = {}) {
     wx = clamp(wx, 0, WORLD_WIDTH - 1);
     wy = clamp(wy, 0, WORLD_HEIGHT - 1);
     const district = this.worldMap[wy][wx];
@@ -426,13 +431,37 @@ export class Game {
     }
     const sec = this.sectors[key];
     if (!sec.npcs) sec.npcs = [];
+    if (!sec.elevators) sec.elevators = [];
+    if (!sec.building) sec.building = getBuildingProfile(district, BIOMES[district.biomeId]);
     this.currentWx = wx;
     this.currentWy = wy;
     this.currentDepth = depth;
 
+    // Unlock this building layer on the elevator directory whenever reached!
+    if (depth >= 2) {
+      this.unlockBuildingFloor(wx, wy, depth);
+    }
+
+    // If player bribed the entrance guards for this building, disable FL-02 laser grids!
+    if (depth === 2 && this.buildingBribed?.[`${wx},${wy}`]) {
+      for (let i = 0; i < sec.tiles.length; i++) {
+        if (sec.tiles[i] === TILES.LASER_GATE) sec.tiles[i] = TILES.BUILDING_FLOOR;
+      }
+    }
+
+    if (!options.preserveElevator) {
+      this.elevatorState = null;
+    }
+
     let pos = sec.spawn;
     if (spawnAt === 'stairsDown' && sec.stairsDown) pos = sec.stairsDown;
-    else if (spawnAt === 'gateN') pos = { x: GATE_MID_X, y: 1 };
+    else if (spawnAt === 'elevatorMain' && sec.elevators?.length) {
+      const mainCab = sec.elevators.find((e) => e.role === 'main') || sec.elevators[0];
+      pos = { x: mainCab.cx, y: mainCab.cy };
+    } else if (spawnAt === 'elevatorAscent' && sec.elevators?.length) {
+      const ascCab = sec.elevators.find((e) => e.role === 'ascent') || sec.elevators[0];
+      pos = { x: ascCab.cx, y: ascCab.cy };
+    } else if (spawnAt === 'gateN') pos = { x: GATE_MID_X, y: 1 };
     else if (spawnAt === 'gateS') pos = { x: GATE_MID_X, y: sec.height - 2 };
     else if (spawnAt === 'gateW') pos = { x: 1, y: GATE_MID_Y };
     else if (spawnAt === 'gateE') pos = { x: sec.width - 2, y: GATE_MID_Y };
@@ -473,13 +502,17 @@ export class Game {
       this.player.ram = this.player.maxRam;
       this.player.heat = 0;
       this.player.statuses = {};
-      this.addLog(`Entered ${sec.name}. Vitals stabilized and cyberware cooled.`, 'heal');
-    } else {
+      if (!options.silentLog) {
+        this.addLog(`Entered ${sec.name}. Vitals stabilized and cyberware cooled.`, 'heal');
+      }
+    } else if (!options.silentLog) {
       this.addLog(`Entered ${sec.name} [Threat Tier ${sec.tier}].`, 'system');
     }
 
     this.updateFOV();
-    this.emit({ type: 'sound', name: 'transit' });
+    if (!options.preserveElevator) {
+      this.emit({ type: 'sound', name: 'transit' });
+    }
     this.emit({ type: 'autosave' });
   }
 
@@ -564,7 +597,7 @@ export class Game {
     if (!sec?.npcs || sec.npcs.length === 0) return;
     const { hour } = this.getCityTime();
     for (const npc of sec.npcs) {
-      if (npc.localVendor) {
+      if (npc.localVendor || npc.isGuard) {
         npc.openForBusiness = true;
         if (!Number.isFinite(npc.fx)) npc.fx = npc.x + 0.5;
         if (!Number.isFinite(npc.fy)) npc.fy = npc.y + 0.5;
@@ -629,10 +662,19 @@ export class Game {
 
   talkToNpc(npcOrId) {
     const isObj = npcOrId && typeof npcOrId === 'object';
+    if (isObj && npcOrId.isGuard) {
+      this.activeGuardUid = npcOrId.uid;
+      this.activeNpcId = npcOrId.npcId || `guard_${npcOrId.guardBiome || 'slums'}`;
+      this.activeNpcLocal = null;
+      this.emit({ type: 'sound', name: 'scan' });
+      this.emit({ type: 'openModal', modal: 'dialogue' });
+      return true;
+    }
     const npcId = typeof npcOrId === 'string' ? npcOrId : npcOrId?.npcId;
     if (!npcId) return false;
     const def = getNpcById(npcId);
     if (!def) return false;
+    this.activeGuardUid = null;
     this.activeNpcId = npcId;
     this.activeNpcLocal = isObj && npcOrId.localVendor
       ? { name: npcOrId.name, title: npcOrId.title, activity: npcOrId.activity, openHoursText: npcOrId.openHoursText, color: npcOrId.color }
@@ -643,6 +685,367 @@ export class Game {
     this.emit({ type: 'sound', name: 'scan' });
     this.emit({ type: 'openModal', modal: 'dialogue' });
     return true;
+  }
+
+  // === BUILDING ENTRANCE GUARDS: PROXIMITY "BUGGER OFF" BARKS & DIALOGUE ACTIONS ===
+
+  getActiveGuard() {
+    if (!this.activeGuardUid) return null;
+    const sec = this.currentSector;
+    return sec?.npcs?.find((n) => n.uid === this.activeGuardUid && n.isGuard) || null;
+  }
+
+  markBuildingGuardsCleared(sec = this.currentSector) {
+    if (!sec?.npcs) return;
+    for (const n of sec.npcs) {
+      if (n.isGuard) {
+        n.cleared = true;
+        n.warningLevel = 0;
+      }
+    }
+  }
+
+  bribeGuard(guardUid = this.activeGuardUid) {
+    const sec = this.currentSector;
+    const guard = sec?.npcs?.find((n) => n.uid === guardUid && n.isGuard);
+    if (!guard) return { ok: false, message: 'No guard found.' };
+    const prof = getGuardProfile(guard.guardBiome);
+    const cost = guard.bribeCost || prof.bribeBase || 40;
+    if (this.player.eddies < cost) {
+      this.addLog(`Not enough Eddies to bribe ${guard.name} (Need ${cost}€$, have ${this.player.eddies}€$).`, 'warn');
+      return { ok: false, message: `"${cost}€$ or bugger off, broke-ass runner."` };
+    }
+    this.player.eddies -= cost;
+    this.markBuildingGuardsCleared(sec);
+    this.buildingBribed[`${this.currentWx},${this.currentWy}`] = true;
+    // Also disable FL-02 laser grids immediately if FL-02 was already generated!
+    const fl2 = this.sectors[sectorKey(this.currentWx, this.currentWy, 2)];
+    if (fl2) {
+      for (let i = 0; i < fl2.tiles.length; i++) {
+        if (fl2.tiles[i] === TILES.LASER_GATE) fl2.tiles[i] = TILES.BUILDING_FLOOR;
+      }
+    }
+    guard.speechText = 'Go on in—FL-02 lasers are offline.';
+    guard.speechTimer = 3.2;
+    this.addLog(`Bribed ${guard.name} (-${cost}€$): Building entrance cleared & FL-02 security lasers disabled!`, 'heal');
+    this.emit({ type: 'sound', name: 'pickup' });
+    return { ok: true, message: prof.bribeSuccess };
+  }
+
+  intimidateGuard(guardUid = this.activeGuardUid) {
+    const sec = this.currentSector;
+    const guard = sec?.npcs?.find((n) => n.uid === guardUid && n.isGuard);
+    if (!guard) return { ok: false, message: 'No guard found.' };
+    const prof = getGuardProfile(guard.guardBiome);
+    const req = guard.intimidateReq || 16;
+    const str = this.getPlayerStat('STR');
+    const ego = this.getPlayerStat('EGO');
+    const cybCount = this.getInstalledCyberDefs().length;
+    const success = str >= req || ego >= req || cybCount >= 3 || this.player.level >= (sec.tier || 1) + 2;
+    if (success) {
+      this.markBuildingGuardsCleared(sec);
+      guard.speechText = 'Alright, alright—go on in...';
+      guard.speechTimer = 3.0;
+      this.addLog(`Intimidated ${guard.name}: Entrance guards stepped aside!`, 'system');
+      this.emit({ type: 'sound', name: 'scan' });
+      return { ok: true, message: prof.intimidateSuccess };
+    }
+    guard.warningLevel = Math.min(2, (guard.warningLevel || 0) + 1);
+    guard.speechText = 'Ha! Bugger off, rookie!';
+    guard.speechTimer = 3.0;
+    this.addLog(`${guard.name} wasn't intimidated (Need STR/EGO ${req}+ or 3+ Chrome).`, 'warn');
+    this.emit({ type: 'sound', name: 'guard_bark' });
+    return { ok: false, message: prof.intimidateFail };
+  }
+
+  bluffGuard(guardUid = this.activeGuardUid) {
+    const sec = this.currentSector;
+    const guard = sec?.npcs?.find((n) => n.uid === guardUid && n.isGuard);
+    if (!guard) return { ok: false, message: 'No guard found.' };
+    const prof = getGuardProfile(guard.guardBiome);
+    const req = guard.bluffReq || 16;
+    const intel = this.getPlayerStat('INT');
+    const success = intel >= req || this.hasCyber('cyberdeck');
+    if (success) {
+      this.markBuildingGuardsCleared(sec);
+      guard.speechText = 'Pass verified. Head to the lift.';
+      guard.speechTimer = 3.0;
+      this.addLog(`Spoofed credentials for ${guard.name}: Building entrance cleared!`, 'system');
+      this.emit({ type: 'sound', name: 'hack' });
+      return { ok: true, message: prof.bluffSuccess };
+    }
+    guard.warningLevel = Math.min(2, (guard.warningLevel || 0) + 1);
+    guard.speechText = 'Fake pass! Bugger off!';
+    guard.speechTimer = 3.0;
+    this.addLog(`${guard.name} saw through your bluff (Need INT ${req}+ or Cyberdeck).`, 'warn');
+    this.emit({ type: 'sound', name: 'guard_bark' });
+    return { ok: false, message: prof.bluffFail };
+  }
+
+  checkGuardProximity(dt = 0, isTurnBased = false) {
+    const sec = this.currentSector;
+    if (!sec?.npcs || this.elevatorState) return;
+    const p = this.player;
+    const pfx = Number.isFinite(p.fx) ? p.fx : p.x + 0.5;
+    const pfy = Number.isFinite(p.fy) ? p.fy : p.y + 0.5;
+
+    for (const guard of sec.npcs) {
+      if (!guard.isGuard) continue;
+      if ((guard.barkCooldown || 0) > 0) {
+        guard.barkCooldown = Math.max(0, guard.barkCooldown - (isTurnBased ? 1.0 : dt));
+      }
+      if ((guard.speechTimer || 0) > 0) {
+        guard.speechTimer = Math.max(0, guard.speechTimer - (isTurnBased ? 1.0 : dt));
+        if (guard.speechTimer <= 0) guard.speechText = '';
+      }
+
+      const gfx = Number.isFinite(guard.fx) ? guard.fx : guard.x + 0.5;
+      const gfy = Number.isFinite(guard.fy) ? guard.fy : guard.y + 0.5;
+      const dist = Math.hypot(pfx - gfx, pfy - gfy);
+      const prof = getGuardProfile(guard.guardBiome);
+
+      if (guard.cleared) {
+        if (dist <= 2.1 && (guard.barkCooldown || 0) <= 0) {
+          const line = this.rng.pick(prof.clearedBarks);
+          guard.speechText = line;
+          guard.speechTimer = 2.6;
+          guard.barkCooldown = 8.0;
+        }
+        continue;
+      }
+
+      if (dist <= 2.35 && (guard.barkCooldown || 0) <= 0) {
+        const veryClose = dist <= 1.55 && ((guard.warningLevel || 0) >= 1 || dist <= 1.25);
+        const barkPool = veryClose ? prof.shoveBarks : prof.warningBarks;
+        const bark = this.rng.pick(barkPool);
+        guard.warningLevel = Math.min(2, (guard.warningLevel || 0) + 1);
+        guard.speechText = bark;
+        guard.speechTimer = 3.2;
+        guard.barkCooldown = isTurnBased ? 3.0 : 3.6;
+
+        this.addLog(`${guard.name}: "${bark}"`, veryClose ? 'warn' : 'info');
+        this.emit({ type: 'sound', name: 'guard_bark' });
+        this.emit({ type: 'floatText', x: guard.x, y: guard.y - 0.5, text: 'HEY!', color: guard.color || '#fb7185' });
+
+        // Gentle physical shove-back when crowding right into a hostile/annoyed guard's face!
+        if (veryClose && !isTurnBased && dist > 0.05) {
+          const pushX = ((pfx - gfx) / dist) * 0.52;
+          const pushY = ((pfy - gfy) / dist) * 0.52;
+          this.moveFloatActor(p, pushX, pushY, 0.27, sec, true);
+          this.emit({ type: 'shake', amount: 1.0 });
+        }
+      }
+    }
+  }
+
+  // === MULTI-LAYER BUILDING ELEVATORS (WAIT-INSIDE-CAB SYSTEM) ===
+
+  getMaxUnlockedFloor(wx = this.currentWx, wy = this.currentWy) {
+    const k = `${wx},${wy}`;
+    return Math.max(2, this.unlockedFloors?.[k] || 2);
+  }
+
+  unlockBuildingFloor(wx, wy, depth) {
+    if (!this.unlockedFloors) this.unlockedFloors = {};
+    const k = `${wx},${wy}`;
+    this.unlockedFloors[k] = Math.max(this.unlockedFloors[k] || 2, depth);
+  }
+
+  getElevatorAt(x, y, sec = this.currentSector) {
+    if (!sec?.elevators || sec.elevators.length === 0) return null;
+    for (const cab of sec.elevators) {
+      if (x >= cab.minX && x <= cab.maxX && y >= cab.minY && y <= cab.maxY) return cab;
+      if (Math.abs(x - cab.panelX) <= 1 && Math.abs(y - cab.panelY) <= 1 && x >= cab.minX - 1 && x <= cab.maxX + 1 && y >= cab.minY - 1 && y <= cab.maxY + 1) {
+        return cab;
+      }
+    }
+    return null;
+  }
+
+  isElevatorDoorClosed(x, y) {
+    const ev = this.elevatorState;
+    if (!ev || !ev.cabBounds) return false;
+    return ev.doorOpenAmount < 0.72 && x === ev.cabBounds.doorX && y === ev.cabBounds.doorY;
+  }
+
+  getAvailableElevatorFloors(cab = null) {
+    const sec = this.currentSector;
+    const district = this.worldMap[this.currentWy]?.[this.currentWx];
+    const biome = BIOMES[sec.biomeId] || BIOMES.slums;
+    const building = sec.building || getBuildingProfile(district, biome);
+    const maxUnlocked = this.getMaxUnlockedFloor(this.currentWx, this.currentWy);
+    const activeCab = cab || this.getElevatorAt(this.player.x, this.player.y, sec);
+    const isAscentLift = activeCab?.role === 'ascent';
+
+    return building.layers.map((layer) => {
+      const isCurrent = layer.depth === this.currentDepth;
+      const unlocked =
+        layer.depth <= maxUnlocked ||
+        (isAscentLift && layer.depth === this.currentDepth + 1);
+      const secVisited = !!this.sectors[sectorKey(this.currentWx, this.currentWy, layer.depth)];
+      const existingSec = this.sectors[sectorKey(this.currentWx, this.currentWy, layer.depth)];
+      const cleared = existingSec && !existingSec.safe && existingSec.enemies.filter((e) => e.hp > 0 && this.isHostileToPlayer(e)).length === 0;
+      return {
+        ...layer,
+        isCurrent,
+        unlocked,
+        visited: secVisited,
+        cleared: !!cleared,
+        reason: unlocked ? '' : `Reach via Floor ${layer.depth - 1} Express Lift to unlock`,
+      };
+    });
+  }
+
+  openElevatorPanel(cab = null) {
+    if (this.elevatorState) return false;
+    const foundCab = cab || this.getElevatorAt(this.player.x, this.player.y);
+    this.activeElevatorId = foundCab?.id || null;
+    this.emit({ type: 'sound', name: 'scan' });
+    this.emit({ type: 'openModal', modal: 'elevator' });
+    return true;
+  }
+
+  startElevatorRide(targetDepth, options = {}) {
+    if (this.gameOver || this.elevatorState) return false;
+    const sec = this.currentSector;
+    const district = this.worldMap[this.currentWy]?.[this.currentWx];
+    const biome = BIOMES[sec.biomeId] || BIOMES.slums;
+    const building = sec.building || getBuildingProfile(district, biome);
+
+    if (targetDepth < 1 || targetDepth > building.maxDepth || targetDepth === this.currentDepth) {
+      return false;
+    }
+
+    const cab = this.getElevatorAt(this.player.x, this.player.y, sec) || sec.elevators?.[0] || null;
+    const floors = this.getAvailableElevatorFloors(cab);
+    const destInfo = floors.find((f) => f.depth === targetDepth);
+    if (!destInfo || !destInfo.unlocked) {
+      this.addLog('That floor is locked—reach it via the Express Lift first!', 'warn');
+      return false;
+    }
+
+    // Unlock target floor immediately when riding to it
+    this.unlockBuildingFloor(this.currentWx, this.currentWy, targetDepth);
+
+    if (options.instant || !cab) {
+      const spawnMode = targetDepth === 1 ? 'elevatorMain' : targetDepth < this.currentDepth ? 'elevatorAscent' : 'elevatorMain';
+      this.enterSector(this.currentWx, this.currentWy, targetDepth, spawnMode);
+      return true;
+    }
+
+    // Ensure player is cleanly inside the 3x3 cab bounds before closing the doors!
+    const p = this.player;
+    p.fx = clamp(Number.isFinite(p.fx) ? p.fx : p.x + 0.5, cab.minX + 0.35, cab.maxX + 0.65);
+    p.fy = clamp(Number.isFinite(p.fy) ? p.fy : p.y + 0.5, cab.minY + 0.35, cab.maxY + 0.65);
+    p.x = clamp(Math.floor(p.fx), cab.minX, cab.maxX);
+    p.y = clamp(Math.floor(p.fy), cab.minY, cab.maxY);
+
+    const floorsToTravel = Math.abs(targetDepth - this.currentDepth);
+    const visualDir = building.goesDown
+      ? (targetDepth > this.currentDepth ? 'down' : 'up')
+      : (targetDepth > this.currentDepth ? 'up' : 'down');
+
+    this.elevatorState = {
+      phase: 'closing',
+      timer: 0,
+      phaseDuration: 0.48,
+      fromDepth: this.currentDepth,
+      toDepth: targetDepth,
+      currentDisplayDepth: this.currentDepth,
+      lastFloorTick: this.currentDepth,
+      floorsToTravel,
+      direction: visualDir,
+      goesDown: building.goesDown,
+      doorOpenAmount: 1.0,
+      cabBounds: { ...cab },
+      buildingName: building.buildingName,
+      targetLayerName: destInfo.name,
+      targetCode: destInfo.code,
+      layers: building.layers,
+      switchedSector: false,
+    };
+
+    this.addLog(`Elevator doors closing — riding to ${destInfo.name}...`, 'system');
+    this.emit({ type: 'sound', name: 'elevator_door' });
+    this.updateFOV();
+    return true;
+  }
+
+  updateElevator(dt) {
+    const ev = this.elevatorState;
+    if (!ev) return;
+
+    ev.timer += dt;
+
+    if (ev.phase === 'closing') {
+      ev.doorOpenAmount = Math.max(0, 1 - ev.timer / ev.phaseDuration);
+      if (ev.timer >= ev.phaseDuration) {
+        ev.doorOpenAmount = 0;
+        ev.phase = 'traveling';
+        ev.timer = 0;
+        ev.phaseDuration = 1.45 + Math.max(0, ev.floorsToTravel - 1) * 0.72;
+        this.emit({ type: 'sound', name: 'elevator_hum' });
+        this.updateFOV();
+      }
+    } else if (ev.phase === 'traveling') {
+      const prog = Math.min(1, ev.timer / ev.phaseDuration);
+      const exactDepth = ev.fromDepth + (ev.toDepth - ev.fromDepth) * prog;
+      const dispDepth = Math.round(exactDepth);
+      ev.currentDisplayDepth = dispDepth;
+      if (dispDepth !== ev.lastFloorTick) {
+        ev.lastFloorTick = dispDepth;
+        this.emit({ type: 'sound', name: 'scan' });
+      }
+      // Cool player cyberware slightly while waiting inside the elevator!
+      if (this.player.heat > 0) {
+        this.player.heat = Math.max(0, this.player.heat - dt * 12);
+      }
+
+      if (ev.timer >= ev.phaseDuration) {
+        // Preserve player's relative position inside the 3x3 cab across floor arrival!
+        const p = this.player;
+        const relX = clamp((p.fx ?? ev.cabBounds.cx + 0.5) - (ev.cabBounds.cx + 0.5), -1.1, 1.1);
+        const relY = clamp((p.fy ?? ev.cabBounds.cy + 0.5) - (ev.cabBounds.cy + 0.5), -1.1, 1.1);
+
+        this.cityMinutes += Math.max(1, ev.floorsToTravel);
+        const spawnMode = ev.toDepth === 1 ? 'elevatorMain' : 'elevatorMain';
+        this.enterSector(this.currentWx, this.currentWy, ev.toDepth, spawnMode, { preserveElevator: true, silentLog: true });
+
+        const newSec = this.currentSector;
+        const destCab = newSec.elevators?.find((e) => e.role === 'main') || newSec.elevators?.[0] || null;
+        if (destCab) {
+          ev.cabBounds = { ...destCab };
+          p.fx = clamp(destCab.cx + 0.5 + relX, destCab.minX + 0.35, destCab.maxX + 0.65);
+          p.fy = clamp(destCab.cy + 0.5 + relY, destCab.minY + 0.35, destCab.maxY + 0.65);
+          p.x = clamp(Math.floor(p.fx), destCab.minX, destCab.maxX);
+          p.y = clamp(Math.floor(p.fy), destCab.minY, destCab.maxY);
+        }
+
+        ev.switchedSector = true;
+        ev.currentDisplayDepth = ev.toDepth;
+        ev.phase = 'opening';
+        ev.timer = 0;
+        ev.phaseDuration = 0.52;
+        ev.doorOpenAmount = 0;
+        this.emit({ type: 'sound', name: 'elevator_ding' });
+        this.emit({ type: 'sound', name: 'elevator_door', delay: 0.14 });
+        this.updateFOV();
+      }
+    } else if (ev.phase === 'opening') {
+      ev.doorOpenAmount = Math.min(1, ev.timer / ev.phaseDuration);
+      if (ev.timer >= ev.phaseDuration) {
+        const destName = ev.targetLayerName;
+        this.elevatorState = null;
+        this.updateFOV();
+        const sec = this.currentSector;
+        this.addLog(
+          sec.safe
+            ? `DING! Arrived at ${destName}. Vitals stabilized.`
+            : `DING! Elevator doors open onto ${destName} [Threat Tier ${sec.tier}].`,
+          sec.safe ? 'heal' : 'system'
+        );
+      }
+    }
   }
 
   buyNoodleMeal() {
@@ -679,16 +1082,31 @@ export class Game {
     });
   }
 
-  useStairs(direction) {
+  useStairs(direction, options = {}) {
     const sec = this.currentSector;
     const tile = sec.tiles[this.player.y * sec.width + this.player.x];
-    if (direction === 'down' && tile === TILES.STAIRS_DOWN) {
-      this.enterSector(this.currentWx, this.currentWy, this.currentDepth + 1, 'entry');
-      return true;
+    const cab = this.getElevatorAt(this.player.x, this.player.y, sec);
+    const biome = BIOMES[sec.biomeId] || BIOMES.slums;
+    const maxDepth = sec.building?.maxDepth || biome.maxDepth || 4;
+
+    if (direction === 'down') {
+      if (tile === TILES.STAIRS_DOWN || (cab && this.currentDepth < maxDepth)) {
+        const targetDepth = this.currentDepth + 1;
+        if (options.animated) {
+          return this.startElevatorRide(targetDepth);
+        }
+        this.unlockBuildingFloor(this.currentWx, this.currentWy, targetDepth);
+        this.enterSector(this.currentWx, this.currentWy, targetDepth, 'elevatorMain');
+        return true;
+      }
     }
     if (direction === 'up') {
-      if (tile === TILES.STAIRS_UP && this.currentDepth > 1) {
-        this.enterSector(this.currentWx, this.currentWy, this.currentDepth - 1, 'stairsDown');
+      if ((tile === TILES.STAIRS_UP || cab) && this.currentDepth > 1) {
+        const targetDepth = this.currentDepth - 1;
+        if (options.animated) {
+          return this.startElevatorRide(targetDepth);
+        }
+        this.enterSector(this.currentWx, this.currentWy, targetDepth, targetDepth === 1 ? 'elevatorMain' : 'stairsDown');
         return true;
       }
       if (tile === TILES.TRANSIT_PAD) {
@@ -696,7 +1114,7 @@ export class Game {
         return true;
       }
     }
-    this.addLog('No elevator or transit pad at your feet.', 'warn');
+    this.addLog('Step inside an elevator cab or transit pad first.', 'warn');
     return false;
   }
 
@@ -704,12 +1122,14 @@ export class Game {
 
   isOpaque(x, y, sec = this.currentSector) {
     if (x < 0 || x >= sec.width || y < 0 || y >= sec.height) return true;
+    if (sec === this.currentSector && this.isElevatorDoorClosed(x, y)) return true;
     const t = sec.tiles[y * sec.width + x];
     return !!getTileInfo(t).opaque;
   }
 
   isWalkable(x, y, sec = this.currentSector, ignoreActors = false) {
     if (x < 0 || x >= sec.width || y < 0 || y >= sec.height) return false;
+    if (sec === this.currentSector && this.isElevatorDoorClosed(x, y)) return false;
     const t = sec.tiles[y * sec.width + x];
     if (!getTileInfo(t).walkable) return false;
     if (!ignoreActors) {
@@ -950,6 +1370,10 @@ export class Game {
         return true;
       }
     }
+    if (tile === TILES.ELEVATOR_PANEL) {
+      const cab = this.getElevatorAt(nx, ny, sec);
+      return this.openElevatorPanel(cab);
+    }
     if (tile === TILES.TERMINAL) {
       return this.hackTerminal(nx, ny);
     }
@@ -1017,6 +1441,7 @@ export class Game {
 
     const moveCost = Math.round((1000 * 100) / this.getPlayerMoveSpeed());
     this.spendPlayerEnergy(moveCost);
+    this.checkGuardProximity(0, true);
     return true;
   }
 
@@ -1064,21 +1489,39 @@ export class Game {
   }
 
   interactNearby() {
+    if (this.elevatorState) return false;
     const p = this.player;
     const sec = this.currentSector;
-    // First check tile underfoot
+    // First check tile underfoot (Elevator Cab, Stairs, Transit Pad)
     const under = sec.tiles[p.y * sec.width + p.x];
-    if (under === TILES.STAIRS_DOWN) return this.useStairs('down');
-    if (under === TILES.STAIRS_UP) return this.useStairs('up');
+    if (under === TILES.ELEVATOR_FLOOR) {
+      const cab = this.getElevatorAt(p.x, p.y, sec);
+      return this.openElevatorPanel(cab);
+    }
+    if (under === TILES.STAIRS_DOWN) return this.useStairs('down', { animated: true });
+    if (under === TILES.STAIRS_UP) return this.useStairs('up', { animated: true });
     if (under === TILES.TRANSIT_PAD) {
       this.emit({ type: 'openModal', modal: 'worldmap' });
       return true;
     }
 
-    // First check adjacent NPC to talk to!
+    // Check adjacent NPC (including Building Entrance Guards!) to talk to!
     const adjNpc = this.getAdjacentNpc();
     if (adjNpc) {
       return this.talkToNpc(adjNpc);
+    }
+
+    // Check adjacent Elevator Floor Selector Panel!
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        const tx = p.x + dx;
+        const ty = p.y + dy;
+        if (tx < 0 || tx >= sec.width || ty < 0 || ty >= sec.height) continue;
+        if (sec.tiles[ty * sec.width + tx] === TILES.ELEVATOR_PANEL) {
+          const cab = this.getElevatorAt(tx, ty, sec);
+          return this.openElevatorPanel(cab);
+        }
+      }
     }
 
     // Check adjacent interactive tiles (or range 6 for terminals with Cyberdeck!)
@@ -3916,6 +4359,7 @@ export class Game {
     for (let ty = minY; ty <= maxY; ty++) {
       for (let tx = minX; tx <= maxX; tx++) {
         if (tx < 0 || tx >= sec.width || ty < 0 || ty >= sec.height) return false;
+        if (sec === this.currentSector && this.isElevatorDoorClosed(tx, ty)) return false;
         const t = sec.tiles[ty * sec.width + tx];
         if (t === TILES.DOOR_CLOSED && isPlayer) {
           sec.tiles[ty * sec.width + tx] = TILES.DOOR_OPEN;
@@ -4386,10 +4830,10 @@ export class Game {
         continue;
       }
 
-      // Tile collision (barrels explode, glass/crates shatter, walls spark!)
+      // Tile collision (barrels explode, glass/crates shatter, closed elevator doors & walls spark!)
       const tile = sec.tiles[ty * sec.width + tx];
       const info = getTileInfo(tile);
-      if (!info.walkable) {
+      if (!info.walkable || this.isElevatorDoorClosed(tx, ty)) {
         if (info.explosive) {
           this.damageTile(tx, ty, 20);
         } else if (tile === TILES.GLASS_WALL) {
@@ -4580,9 +5024,16 @@ export class Game {
   updateRealtime(dt, input = {}) {
     if (this.gameOver) return false;
     const p = this.player;
-    const sec = this.currentSector;
-    if (!sec || !p) return false;
+    if (!p) return false;
     dt = Number.isFinite(dt) ? Math.max(0, Math.min(0.05, dt)) : 0.016;
+
+    // 0. Advance active Elevator Ride state machine BEFORE caching currentSector (since traveling switches floors!)
+    if (this.elevatorState) {
+      this.updateElevator(dt);
+    }
+
+    const sec = this.currentSector;
+    if (!sec) return false;
 
     this.rtTime = (this.rtTime || 0) + dt;
     if (!Number.isFinite(p.fx)) p.fx = (Number.isFinite(p.x) ? p.x : 0) + 0.5;
@@ -4664,11 +5115,14 @@ export class Game {
       p.isMoving = false;
     }
 
-    // 3. Real-time bullets & real-time enemies (paused on safe Street Floors!)
+    // 3. Real-time bullets & real-time enemies (paused on safe Street Floors & while traveling inside sealed elevator!)
     this.updateRealtimeBullets(dt, enemyScale);
-    if (!sec.safe) {
+    if (!sec.safe && (!this.elevatorState || this.elevatorState.phase === 'opening')) {
       this.updateRealtimeEnemies(dt, enemyScale);
     }
+
+    // 3b. Building Entrance Guard proximity "bugger off" barks & shove-back!
+    this.checkGuardProximity(dt, false);
 
     // 4. Smoothly fade afterimages
     this.afterimages = this.afterimages
@@ -4739,6 +5193,8 @@ export class Game {
       cityMinutes: this.cityMinutes,
       activeNpcId: this.activeNpcId,
       activeVendorId: this.activeVendorId,
+      unlockedFloors: this.unlockedFloors || {},
+      buildingBribed: this.buildingBribed || {},
       gameOver: this.gameOver,
       victory: this.victory,
       currentWx: this.currentWx,
@@ -4767,7 +5223,12 @@ export class Game {
     g.worldTime = data.worldTime || 0;
     g.cityMinutes = data.cityMinutes ?? 9 * 60;
     g.activeNpcId = data.activeNpcId || null;
+    g.activeGuardUid = null;
     g.activeVendorId = data.activeVendorId || null;
+    g.activeElevatorId = null;
+    g.elevatorState = null;
+    g.unlockedFloors = data.unlockedFloors || {};
+    g.buildingBribed = data.buildingBribed || {};
     g.gameOver = !!data.gameOver;
     g.victory = !!data.victory;
     g.currentWx = data.currentWx;

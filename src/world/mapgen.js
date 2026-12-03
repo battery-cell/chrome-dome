@@ -3,9 +3,9 @@
 // District Safe Outpost Clinics/Shops, Vertical Elevators & Scheduled NPC Spawns
 
 import { TILES, getTileInfo } from './tiles.js';
-import { BIOMES, WORLD_WIDTH, WORLD_HEIGHT, getLayerName } from '../data/world.js';
+import { BIOMES, WORLD_WIDTH, WORLD_HEIGHT, getLayerName, getBuildingProfile } from '../data/world.js';
 import { ENEMY_TEMPLATES } from '../data/enemies.js';
-import { getNpcsForSector, getNpcScheduleEntry } from '../data/npcs.js';
+import { getNpcsForSector, getNpcScheduleEntry, getGuardProfile } from '../data/npcs.js';
 import { generateLootDrop, createConsumable } from '../data/items.js';
 import { RNG } from '../engine/rng.js';
 
@@ -47,6 +47,200 @@ export function instantiateNpc(npcDef, currentHour = 9) {
     energy: 0,
     quickness: 85,
     desc: `${npcDef.title} (${npcDef.openHoursText})`,
+  };
+}
+
+function carveElevatorCab({ cx, cy, doorSide = 'south', role = 'main', id = 'elev_main', setTile, elevators }) {
+  // 5x5 outer steel elevator shaft casing (cx-2..cx+2, cy-2..cy+2)
+  for (let y = cy - 2; y <= cy + 2; y++) {
+    for (let x = cx - 2; x <= cx + 2; x++) {
+      const isEdge = x === cx - 2 || x === cx + 2 || y === cy - 2 || y === cy + 2;
+      setTile(x, y, isEdge ? TILES.ELEVATOR_WALL : TILES.ELEVATOR_FLOOR);
+    }
+  }
+  let doorX = cx;
+  let doorY = cy + 2;
+  let panelX = cx + 2;
+  let panelY = cy;
+  if (doorSide === 'south') {
+    doorX = cx; doorY = cy + 2;
+    panelX = cx + 2; panelY = cy;
+  } else if (doorSide === 'north') {
+    doorX = cx; doorY = cy - 2;
+    panelX = cx + 2; panelY = cy;
+  } else if (doorSide === 'east') {
+    doorX = cx + 2; doorY = cy;
+    panelX = cx; panelY = cy - 2;
+  } else if (doorSide === 'west') {
+    doorX = cx - 2; doorY = cy;
+    panelX = cx; panelY = cy - 2;
+  }
+  setTile(doorX, doorY, TILES.ELEVATOR_DOOR);
+  setTile(panelX, panelY, TILES.ELEVATOR_PANEL);
+
+  const cab = {
+    id,
+    role,
+    cx,
+    cy,
+    minX: cx - 1,
+    maxX: cx + 1,
+    minY: cy - 1,
+    maxY: cy + 1,
+    doorX,
+    doorY,
+    doorSide,
+    panelX,
+    panelY,
+  };
+  if (elevators) elevators.push(cab);
+  return cab;
+}
+
+function buildRealStorefront({ bx, by, bw, bh, doorSide = 'south', setTile }) {
+  for (let y = by; y < by + bh; y++) {
+    for (let x = bx; x < bx + bw; x++) {
+      const isTop = y === by;
+      const isBot = y === by + bh - 1;
+      const isLeft = x === bx;
+      const isRight = x === bx + bw - 1;
+      const isCorner = (isTop || isBot) && (isLeft || isRight);
+      const isFront = (doorSide === 'south' && isBot) || (doorSide === 'north' && isTop);
+
+      if (isCorner) {
+        setTile(x, y, TILES.WALL_NEON);
+      } else if (isFront) {
+        setTile(x, y, TILES.GLASS_WALL);
+      } else if (isTop || isBot || isLeft || isRight) {
+        setTile(x, y, TILES.BUILDING_WALL);
+      } else {
+        setTile(x, y, TILES.BUILDING_FLOOR);
+      }
+    }
+  }
+  const mx = bx + Math.floor(bw / 2);
+  if (doorSide === 'south') {
+    setTile(mx - 1, by + bh - 1, TILES.DOOR_OPEN);
+    setTile(mx, by + bh - 1, TILES.DOOR_OPEN);
+  } else if (doorSide === 'north') {
+    setTile(mx - 1, by, TILES.DOOR_OPEN);
+    setTile(mx, by, TILES.DOOR_OPEN);
+  }
+}
+
+function createEntranceGuard({ x, y, wx, wy, biome, district, building, rng, slotIndex = 0 }) {
+  const prof = getGuardProfile(biome.id);
+  const name = prof.names[(slotIndex + wx * 3 + wy * 5) % prof.names.length];
+  const tier = district?.tier || biome.tier || 1;
+  const bribeCost = prof.bribeBase + Math.max(0, tier - 1) * 10;
+  return {
+    uid: `npc_guard_${wx}_${wy}_${slotIndex}`,
+    npcId: `guard_${biome.id}`,
+    isGuard: true,
+    guardBiome: biome.id,
+    buildingName: building.buildingName,
+    buildingType: building.buildingType,
+    name,
+    title: prof.title,
+    factionLabel: prof.factionLabel,
+    role: 'guard',
+    faction: biome.corpHQ ? 'omnicorp' : biome.id === 'hub' ? 'free_runners' : 'scavs',
+    sprite: prof.sprite,
+    color: prof.color,
+    specialty: `${building.buildingName} Entrance Security`,
+    openHoursText: '24/7 Watch Duty',
+    isNpc: true,
+    isAlly: true,
+    x,
+    y,
+    fx: x + 0.5,
+    fy: y + 0.5,
+    homeX: x,
+    homeY: y,
+    targetX: x,
+    targetY: y,
+    activity: `Guarding ${building.buildingName} Entrance`,
+    openForBusiness: true,
+    cleared: false,
+    warningLevel: 0,
+    barkCooldown: 0,
+    speechText: '',
+    speechTimer: 0,
+    bribeCost,
+    intimidateReq: 15 + tier,
+    bluffReq: 15 + tier,
+    hp: 999,
+    maxHp: 999,
+    energy: 0,
+    quickness: 95,
+    desc: `${name} — ${prof.title} guarding ${building.buildingName}. Press [E] or click to talk; stay back or they'll tell you to bugger off.`,
+  };
+}
+
+function buildMainStreetBuilding({ wx, wy, district, biome, building, setTile, props, elevators, npcs, rng }) {
+  // Real Multi-Story Building Footprint on Street Level: x = 21..33 (13w), y = 4..14 (11h)
+  const bx = 21;
+  const by = 4;
+  const bw = 13;
+  const bh = 11;
+
+  for (let y = by; y < by + bh; y++) {
+    for (let x = bx; x < bx + bw; x++) {
+      const isTop = y === by;
+      const isBot = y === by + bh - 1;
+      const isLeft = x === bx;
+      const isRight = x === bx + bw - 1;
+      const isCorner = (isTop || isBot) && (isLeft || isRight);
+      if (isCorner) {
+        setTile(x, y, TILES.WALL_NEON);
+      } else if (isTop || isLeft || isRight) {
+        setTile(x, y, TILES.BUILDING_WALL);
+      } else if (isBot) {
+        // Street-facing building facade: armored glass lobby windows + wide central entrance!
+        if (x >= 26 && x <= 28) setTile(x, y, TILES.DOOR_OPEN);
+        else if (x === 23 || x === 24 || x === 30 || x === 31) setTile(x, y, TILES.GLASS_WALL);
+        else setTile(x, y, TILES.BUILDING_WALL);
+      } else {
+        setTile(x, y, TILES.BUILDING_FLOOR);
+      }
+    }
+  }
+
+  // Interior Ground-Floor Lobby furnishings (Security / Reception Desk + architectural pillars)
+  setTile(23, 11, TILES.SECURITY_DESK);
+  setTile(24, 11, TILES.SECURITY_DESK);
+  setTile(31, 11, TILES.WALL_NEON);
+  setTile(23, 8, TILES.WALL_NEON);
+  setTile(31, 8, TILES.WALL_NEON);
+
+  // Enclosed 3x3 Main Building Elevator Cab at rear of lobby (interior x=26..28, y=6..8; door at 27,9!)
+  const cab = carveElevatorCab({
+    cx: 27,
+    cy: 7,
+    doorSide: 'south',
+    role: 'main',
+    id: 'elev_lobby',
+    setTile,
+    elevators,
+  });
+
+  // Exterior neon awning/marquee label & interior elevator directory label
+  const layerRange = building.goesDown
+    ? `FL-01 ↔ B${building.maxDepth - 1}`
+    : `FL-01 ↔ FL-0${building.maxDepth}`;
+  const headerTag = building.corpHQ
+    ? `${building.buildingName.toUpperCase()} (${layerRange} • AV 9–14)`
+    : `${building.buildingName.toUpperCase()} (${layerRange}${district?.hasBoss ? ' • BOSS' : ''})`;
+  props.push({ x: 27, y: 13, label: headerTag, color: building.color });
+  props.push({ x: 27, y: 5, label: `ELEVATOR CAB [E]`, color: '#22d3ee' });
+
+  // Station 2 interactive Entrance Guards flanking the front doors outside on the street!
+  npcs.push(createEntranceGuard({ x: 25, y: 15, wx, wy, biome, district, building, rng, slotIndex: 0 }));
+  npcs.push(createEntranceGuard({ x: 29, y: 15, wx, wy, biome, district, building, rng, slotIndex: 1 }));
+
+  return {
+    bounds: { x: bx, y: by, w: bw, h: bh, doorY: by + bh - 1 },
+    cab,
   };
 }
 
@@ -94,6 +288,7 @@ function carveBorderStreetGates({ wx, wy, width, height, setTile, getTile, props
 export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 }) {
   const rng = new RNG(seed ^ (wx * 73856093) ^ (wy * 19349663) ^ (depth * 83492791));
   const biome = BIOMES[district.biomeId] || BIOMES.slums;
+  const building = getBuildingProfile(district, biome);
   const width = SECTOR_WIDTH;
   const height = SECTOR_HEIGHT;
 
@@ -105,6 +300,7 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
   const enemies = [];
   const npcs = [];
   const props = [];
+  const elevators = [];
 
   const setTile = (x, y, t) => {
     if (x >= 0 && x < width && y >= 0 && y < height) {
@@ -115,6 +311,7 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
     if (x < 0 || x >= width || y < 0 || y >= height) return TILES.WALL_NEON;
     return tiles[y * width + x];
   };
+  const isOpenFloor = (t) => t === TILES.FLOOR || t === TILES.BUILDING_FLOOR;
 
   // Spawn scheduled NPCs belonging to this exact (wx, wy, depth) layer!
   const sectorNpcDefs = getNpcsForSector(wx, wy, depth);
@@ -124,73 +321,79 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
 
   // Crafted Civic Layer 1: Rust Market Street Boulevard (1,1,1)
   if (biome.id === 'hub' && depth === 1) {
-    return buildRustMarketStreet({ width, height, tiles, explored, visible, fireTurns, items, enemies, npcs, props, district, biome, wx, wy, depth, setTile, getTile });
+    return buildRustMarketStreet({ width, height, tiles, explored, visible, fireTurns, items, enemies, npcs, props, elevators, building, district, biome, wx, wy, depth, setTile, getTile, rng });
   }
 
   // Crafted Civic Layer 2: Rust Undercity Night-Market (1,1,2)
   if (biome.id === 'hub' && depth === 2) {
-    return buildUndercityMarket({ width, height, tiles, explored, visible, fireTurns, items, enemies, npcs, props, district, biome, wx, wy, depth, setTile, getTile });
+    return buildUndercityMarket({ width, height, tiles, explored, visible, fireTurns, items, enemies, npcs, props, elevators, building, district, biome, wx, wy, depth, setTile });
   }
 
-  // EVERY District's Floor 1 (depth === 1) is a Living Street Floor with Vendors, Missions & Tower Breach Lift!
+  // EVERY District's Floor 1 (depth === 1) is a Living Street Floor with Real Buildings, Guards & Elevators!
   if (depth === 1) {
-    return buildDistrictStreetFloor({ width, height, tiles, explored, visible, fireTurns, items, enemies, npcs, props, district, biome, wx, wy, depth, setTile, getTile, rng });
+    return buildDistrictStreetFloor({ width, height, tiles, explored, visible, fireTurns, items, enemies, npcs, props, elevators, building, district, biome, wx, wy, depth, setTile, getTile, rng });
   }
 
-  // === ARCHITECTURAL MEGABLOCK TOWER FLOOR GENERATOR ===
-  // Structured open central atrium spine, glass-walled gang suites & hab-apartments,
-  // tactical breach doorways, cover crates, fuel/cryo canisters & Ascent Elevator Bank!
-  tiles.fill(TILES.WALL);
+  // === MULTI-LAYER ARCHITECTURAL BUILDING FLOOR GENERATOR (FL-02, FL-03, FL-04 / B1..B3) ===
+  tiles.fill(TILES.BUILDING_WALL);
 
-  // Outer reinforced megablock exterior
+  const isTopLayer = depth >= biome.maxDepth;
+  const isConduitSubdeck = biome.id === 'sewers' || biome.id === 'hub';
+
+  // Outer armored building perimeter (with panoramic skyline glass on top Penthouse layers!)
   for (let x = 0; x < width; x++) {
-    setTile(x, 0, TILES.WALL_NEON);
-    setTile(x, height - 1, TILES.WALL_NEON);
+    const isWindow = isTopLayer && !isConduitSubdeck && x >= 8 && x <= width - 9 && x % 4 !== 0;
+    setTile(x, 0, isWindow ? TILES.GLASS_WALL : TILES.BUILDING_WALL);
+    setTile(x, height - 1, isWindow ? TILES.GLASS_WALL : TILES.BUILDING_WALL);
   }
   for (let y = 0; y < height; y++) {
-    setTile(0, y, TILES.WALL_NEON);
-    setTile(width - 1, y, TILES.WALL_NEON);
+    setTile(0, y, TILES.BUILDING_WALL);
+    setTile(width - 1, y, TILES.BUILDING_WALL);
   }
 
   const rooms = [];
   const hasVendorOutpost = sectorNpcDefs.length > 0;
-  const isConduitSubdeck = biome.id === 'sewers';
 
-  // 1. GRAND CENTRAL TOWER ATRIUM / CORRIDOR SPINE (5 tiles wide: y = 16..20, x = 2..53)
+  // 1. GRAND CENTRAL BUILDING CORRIDOR SPINE (5 tiles wide: y = 16..20, x = 5..50)
   for (let y = 16; y <= 20; y++) {
-    for (let x = 2; x <= width - 3; x++) {
-      setTile(x, y, TILES.FLOOR);
+    for (let x = 5; x <= width - 6; x++) {
+      setTile(x, y, TILES.BUILDING_FLOOR);
     }
   }
 
   // Central North-South Cross-Hallway (3 tiles wide: x = 26..28, y = 2..35)
   for (let y = 2; y <= height - 3; y++) {
     for (let x = GATE_MID_X - 1; x <= GATE_MID_X + 1; x++) {
-      setTile(x, y, TILES.FLOOR);
+      setTile(x, y, TILES.BUILDING_FLOOR);
     }
   }
 
-  // West Breach Lobby (x = 3..10, y = 14..22)
-  const entryRoom = { x: 3, y: 14, w: 8, h: 9, cx: 7, cy: 18, kind: 'lobby' };
+  // West Main Elevator Foyer / Floor Lobby (x = 5..12, y = 14..22)
+  const entryRoom = { x: 5, y: 14, w: 8, h: 9, cx: 8, cy: 18, kind: 'lobby' };
   for (let y = entryRoom.y; y < entryRoom.y + entryRoom.h; y++) {
     for (let x = entryRoom.x; x < entryRoom.x + entryRoom.w; x++) {
-      setTile(x, y, TILES.FLOOR);
+      setTile(x, y, TILES.BUILDING_FLOOR);
     }
+  }
+  // Layer 2 Security Mezzanine gets a lobby reception / security desk flanking the arrival foyer!
+  if (depth === 2) {
+    setTile(8, 15, TILES.SECURITY_DESK);
+    setTile(9, 15, TILES.SECURITY_DESK);
   }
   rooms.push(entryRoom);
 
-  // East Ascent Elevator Foyer / Penthouse Vault (x = 45..52, y = 14..22)
-  const farRoom = { x: 45, y: 14, w: 8, h: 9, cx: 49, cy: 18, kind: 'lift_bank' };
+  // East Express Elevator Foyer / Penthouse Vault (x = 43..50, y = 14..22)
+  const farRoom = { x: 43, y: 14, w: 8, h: 9, cx: 47, cy: 18, kind: 'lift_bank' };
   for (let y = farRoom.y; y < farRoom.y + farRoom.h; y++) {
     for (let x = farRoom.x; x < farRoom.x + farRoom.w; x++) {
-      setTile(x, y, TILES.FLOOR);
+      setTile(x, y, TILES.BUILDING_FLOOR);
     }
   }
-  // Glass security partition flanking the elevator bank entrance (smashable!)
-  setTile(44, 15, TILES.GLASS_WALL);
-  setTile(44, 16, TILES.GLASS_WALL);
-  setTile(44, 20, TILES.GLASS_WALL);
-  setTile(44, 21, TILES.GLASS_WALL);
+  // Glass security partition flanking the east foyer entrance (smashable!)
+  setTile(43, 15, TILES.GLASS_WALL);
+  setTile(43, 16, TILES.GLASS_WALL);
+  setTile(43, 20, TILES.GLASS_WALL);
+  setTile(43, 21, TILES.GLASS_WALL);
   rooms.push(farRoom);
 
   // 2. SAFE VENDOR OUTPOST (NW Suite when district hosts named Ripperdoc / Gunrunner)
@@ -205,16 +408,15 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
           x === safeZoneBox.x + safeZoneBox.w - 1 ||
           y === safeZoneBox.y ||
           y === safeZoneBox.y + safeZoneBox.h - 1;
-        setTile(x, y, edge ? TILES.GLASS_WALL : TILES.FLOOR);
+        setTile(x, y, edge ? TILES.GLASS_WALL : TILES.BUILDING_FLOOR);
       }
     }
-    // Wide open doorways facing South onto the main atrium & East onto cross-hall
     setTile(11, safeZoneBox.y + safeZoneBox.h - 1, TILES.DOOR_OPEN);
     setTile(12, safeZoneBox.y + safeZoneBox.h - 1, TILES.DOOR_OPEN);
-    setTile(11, safeZoneBox.y + safeZoneBox.h, TILES.FLOOR);
-    setTile(12, safeZoneBox.y + safeZoneBox.h, TILES.FLOOR);
-    setTile(11, safeZoneBox.y + safeZoneBox.h + 1, TILES.FLOOR);
-    setTile(12, safeZoneBox.y + safeZoneBox.h + 1, TILES.FLOOR);
+    setTile(11, safeZoneBox.y + safeZoneBox.h, TILES.BUILDING_FLOOR);
+    setTile(12, safeZoneBox.y + safeZoneBox.h, TILES.BUILDING_FLOOR);
+    setTile(11, safeZoneBox.y + safeZoneBox.h + 1, TILES.BUILDING_FLOOR);
+    setTile(12, safeZoneBox.y + safeZoneBox.h + 1, TILES.BUILDING_FLOOR);
     setTile(safeZoneBox.x + safeZoneBox.w - 1, 8, TILES.DOOR_OPEN);
     setTile(safeZoneBox.x + safeZoneBox.w - 1, 9, TILES.DOOR_OPEN);
 
@@ -239,15 +441,28 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
     y >= safeZoneBox.y &&
     y < safeZoneBox.y + safeZoneBox.h;
 
-  // 3. ARCHITECTURAL WING SUITES (North Wing y=3..13, South Wing y=23..34)
-  // Partitioned into crisp apartments, gang dens, security suites, server bays & lounges!
+  // 3. LAYER-SPECIFIC ARCHITECTURAL WING SUITES (North Wing y=3..14, South Wing y=22..34)
   const suiteLabels = isConduitSubdeck
-    ? ['COOLANT BAY', 'SERVER VAULT', 'PUMP STATION', 'DATA NODE', 'SUB-CONDUIT', 'RELAY DECK']
+    ? depth >= 4
+      ? ['CRYPT CORE', 'AI NEXUS', 'VAULT NODE', 'DEEP RELAY', 'SEALED ARCHIVE']
+      : ['COOLANT BAY', 'SERVER VAULT', 'PUMP STATION', 'DATA NODE', 'SUB-CONDUIT', 'RELAY DECK']
     : biome.id === 'foundry'
-    ? ['ASSEMBLY BAY', 'MUNITIONS', 'SECURITY WING', 'SMELTER FLOOR', 'DRONE DOCK', 'FORGE OFFICE']
+    ? depth === 2
+      ? ['SECURITY CHECK', 'BADGE OFFICE', 'ASSEMBLY BAY', 'DRONE DOCK', 'GUARD ROOM']
+      : depth === 3
+      ? ['MUNITIONS LAB', 'R&D TESTING', 'SMELTER FLOOR', 'ALLOY PRESS', 'FORGE OFFICE']
+      : ['OVERSEER SUITE', 'BOARDROOM', 'EXEC VAULT', 'COMMAND DECK', 'ARMORY']
     : biome.id === 'spire'
-    ? ['EXEC SUITE', 'SECURITY HUB', 'VIP LOUNGE', 'SERVER CORE', 'COMMAND DECK', 'VAULT FOYER']
-    : ['GANG DEN', 'HAB-SUITE', 'DRUG LAB', 'STASH ROOM', 'NEON LOUNGE', 'CHOP SHOP'];
+    ? depth === 2
+      ? ['SECURITY HUB', 'SCANNER DECK', 'ARMORY BAY', 'DISPATCH', 'CHECKPOINT']
+      : depth === 3
+      ? ['EXEC SUITE', 'VIP LOUNGE', 'SERVER CORE', 'ATRIUM OFFICE', 'BLACK-ICE LAB']
+      : ['APEX THRONE', 'SKYLINE SUITE', 'CROWN VAULT', 'COMMAND DECK', 'PENTHOUSE']
+    : depth === 2
+    ? ['SECURITY LOBBY', 'GUARD ROOM', 'STASH ROOM', 'CHECKPOINT', 'MAILROOM']
+    : depth === 3
+    ? ['HAB-SUITE', 'GANG DEN', 'DRUG LAB', 'CHOP SHOP', 'NEON LOUNGE', 'APARTMENT']
+    : ['BOSS SUITE', 'SKYLINE LOUNGE', 'PENTHOUSE DEN', 'ARMORY VAULT', 'VIP ROOM'];
 
   const buildArchitecturalWing = (wingTop, wingBot, atriumEdgeY, startX, endX) => {
     const wingRooms = [];
@@ -256,7 +471,10 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
     while (curX < endX - 6 && guard < 16) {
       guard++;
       const rem = endX - curX;
-      const rw = rem <= 14 ? rem : rng.int(8, Math.min(12, rem - 7));
+      // Layer 3 Hab-Blocks have slightly tighter modular apartments; Top Penthouse has wider suites!
+      const minW = depth === 3 ? 7 : depth >= 4 ? 10 : 8;
+      const maxW = depth === 3 ? 10 : depth >= 4 ? 14 : 12;
+      const rw = rem <= maxW + 2 ? rem : rng.int(minW, Math.min(maxW, rem - 7));
       const rx = curX;
       const ry = wingTop;
       const rh = wingBot - wingTop + 1;
@@ -271,10 +489,10 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
         label: rng.pick(suiteLabels),
       };
 
-      // Carve clean suite interior
+      // Carve clean suite interior with polished building floor
       for (let y = room.y; y < room.y + room.h; y++) {
         for (let x = room.x; x < room.x + room.w; x++) {
-          setTile(x, y, TILES.FLOOR);
+          setTile(x, y, TILES.BUILDING_FLOOR);
         }
       }
 
@@ -284,76 +502,60 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
       const doorX = room.cx;
       for (let x = room.x; x < room.x + room.w; x++) {
         if (x === doorX || x === doorX - 1) {
-          // Wide 2-tile breach doorway (occasional closed door or laser gate on 1st tile)
           const doorTile =
             x === doorX && rng.chance(0.32)
-              ? biome.id === 'foundry' || biome.id === 'spire'
+              ? biome.id === 'foundry' || biome.id === 'spire' || depth === 2
                 ? rng.chance(0.35)
                   ? TILES.LASER_GATE
                   : TILES.DOOR_CLOSED
                 : TILES.DOOR_CLOSED
-              : TILES.FLOOR;
+              : TILES.BUILDING_FLOOR;
           setTile(x, wallY, doorTile);
-          setTile(x, corridorGapY, TILES.FLOOR);
+          setTile(x, corridorGapY, TILES.BUILDING_FLOOR);
         } else if (x > room.x && x < room.x + room.w - 1) {
-          // Smashable observation glass panes facing the central hallway!
           setTile(x, wallY, TILES.GLASS_WALL);
-          setTile(x, corridorGapY, TILES.FLOOR);
+          setTile(x, corridorGapY, TILES.BUILDING_FLOOR);
         } else {
-          // Structural neon corner pillar
           setTile(x, wallY, TILES.WALL_NEON);
-          setTile(x, corridorGapY, TILES.FLOOR);
+          setTile(x, corridorGapY, TILES.BUILDING_FLOOR);
         }
       }
 
-      // Interconnecting side doorway between adjacent suites for Hotline-Miami room-to-room flanking!
-      if (wingRooms.length > 0 && rng.chance(0.75)) {
+      if (wingRooms.length > 0 && rng.chance(depth === 3 ? 0.85 : 0.72)) {
         const doorY = room.cy;
-        setTile(rx, doorY, rng.chance(0.45) ? TILES.DOOR_CLOSED : TILES.FLOOR);
-        setTile(rx, doorY + 1, TILES.FLOOR);
+        setTile(rx, doorY, rng.chance(0.45) ? TILES.DOOR_CLOSED : TILES.BUILDING_FLOOR);
+        setTile(rx, doorY + 1, TILES.BUILDING_FLOOR);
       }
 
       wingRooms.push(room);
       rooms.push(room);
-      curX += rw - 1; // share clean 1-tile architectural partition wall!
+      curX += rw - 1;
     }
     return wingRooms;
   };
 
-  // North-West Wing (skip if occupied by Safe Vendor Outpost)
   if (!hasVendorOutpost) {
-    buildArchitecturalWing(3, 14, 16, 4, GATE_MID_X - 2);
+    buildArchitecturalWing(3, 14, 16, 6, GATE_MID_X - 2);
   } else {
-    // Open walkway connecting Safe Outpost East doors (x=19, y=8..9) straight to central cross-hall (x=26)
     for (let x = safeZoneBox.x + safeZoneBox.w; x <= GATE_MID_X - 1; x++) {
-      setTile(x, 8, TILES.FLOOR);
-      setTile(x, 9, TILES.FLOOR);
+      setTile(x, 8, TILES.BUILDING_FLOOR);
+      setTile(x, 9, TILES.BUILDING_FLOOR);
     }
   }
-  // North-East Wing
-  buildArchitecturalWing(3, 14, 16, GATE_MID_X + 2, width - 5);
-  // South-West Wing
-  buildArchitecturalWing(22, 34, 20, 4, GATE_MID_X - 2);
-  // South-East Wing
-  buildArchitecturalWing(22, 34, 20, GATE_MID_X + 2, width - 5);
+  buildArchitecturalWing(3, 14, 16, GATE_MID_X + 2, width - 7);
+  buildArchitecturalWing(22, 34, 20, 6, GATE_MID_X - 2);
+  buildArchitecturalWing(22, 34, 20, GATE_MID_X + 2, width - 7);
 
-  // Connect side cross-hall doors so East/West wings open cleanly into the central N-S cross-avenue
   for (const cy of [8, 9, 28, 29]) {
     if (!isInsideSafeOutpost(GATE_MID_X - 3, cy)) {
-      setTile(GATE_MID_X - 3, cy, TILES.FLOOR);
-      setTile(GATE_MID_X - 2, cy, TILES.FLOOR);
+      setTile(GATE_MID_X - 3, cy, TILES.BUILDING_FLOOR);
+      setTile(GATE_MID_X - 2, cy, TILES.BUILDING_FLOOR);
     }
-    setTile(GATE_MID_X + 2, cy, TILES.FLOOR);
-    setTile(GATE_MID_X + 3, cy, TILES.FLOOR);
-  }
-
-  // 4. SEAMLESS N/S/E/W STREET GATES ON FLOOR 1
-  if (depth === 1) {
-    carveBorderStreetGates({ wx, wy, width, height, setTile, getTile, props });
+    setTile(GATE_MID_X + 2, cy, TILES.BUILDING_FLOOR);
+    setTile(GATE_MID_X + 3, cy, TILES.BUILDING_FLOOR);
   }
 
   // 5. ARCHITECTURAL COVER, PILLARS, EXPLOSIVE CANISTERS & BIOME HAZARDS
-  // Rhythmic neon atrium pillars + cover crates + fuel/cryo barrels along the central battle corridor!
   for (const px of [15, 22, 32, 39]) {
     setTile(px, 16, TILES.WALL_NEON);
     setTile(px, 20, TILES.WALL_NEON);
@@ -363,21 +565,19 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
 
   const suiteRooms = rooms.filter((r) => r !== safeZoneBox && r !== entryRoom && r !== farRoom);
   for (const r of suiteRooms) {
-    // Label a subset of suites cleanly so the tower reads like a real building!
     if (rng.chance(0.55)) {
       props.push({ x: r.cx, y: r.y, label: r.label, color: biome.accent || '#22d3ee' });
     }
-    // Interior cover crates & explosive barrels placed for knockback bowling!
-    const crateCount = rng.int(1, 3);
+    const crateCount = rng.int(1, depth === 3 ? 4 : 3);
     for (let c = 0; c < crateCount; c++) {
       const cx = rng.int(r.x + 1, Math.max(r.x + 1, r.x + r.w - 2));
       const cy = rng.int(r.y + 1, Math.max(r.y + 1, r.y + r.h - 2));
-      if (getTile(cx, cy) === TILES.FLOOR) setTile(cx, cy, TILES.CRATE);
+      if (isOpenFloor(getTile(cx, cy))) setTile(cx, cy, TILES.CRATE);
     }
     if (rng.chance(0.72)) {
       const bx = rng.int(r.x + 1, Math.max(r.x + 1, r.x + r.w - 2));
       const by = rng.int(r.y + 1, Math.max(r.y + 1, r.y + r.h - 2));
-      if (getTile(bx, by) === TILES.FLOOR) {
+      if (isOpenFloor(getTile(bx, by))) {
         setTile(bx, by, rng.chance(0.68) ? TILES.BARREL_FUEL : TILES.BARREL_CRYO);
       }
     }
@@ -387,7 +587,7 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
       const ly = rng.int(r.y + 1, Math.max(r.y + 1, r.y + r.h - 2));
       for (let dy = -1; dy <= 1; dy++) {
         for (let dx = -1; dx <= 1; dx++) {
-          if (rng.chance(0.5) && getTile(lx + dx, ly + dy) === TILES.FLOOR) {
+          if (rng.chance(0.5) && isOpenFloor(getTile(lx + dx, ly + dy))) {
             setTile(lx + dx, ly + dy, liquid);
           }
         }
@@ -395,30 +595,56 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
     }
   }
 
-  // 6. ENTRY BREACH POINT & ASCENT ELEVATOR BANK
-  const spawn = hasVendorOutpost ? { x: 12, y: 17 } : { x: entryRoom.cx, y: entryRoom.cy };
-  setTile(spawn.x, spawn.y, depth === 1 ? TILES.FLOOR : TILES.STAIRS_UP);
+  // 6. PHYSICAL 3x3 ENCLOSED ELEVATOR CABS (West Main Elevator & East Express Ascent Elevator!)
+  const mainCab = carveElevatorCab({
+    cx: 3,
+    cy: 18,
+    doorSide: 'east',
+    role: 'main',
+    id: 'elev_main',
+    setTile,
+    elevators,
+  });
+  // Ensure approach tile outside West elevator door is open floor
+  setTile(6, 18, TILES.BUILDING_FLOOR);
+  const spawn = { x: mainCab.cx, y: mainCab.cy };
+  const curLayerInfo = building.layers.find((l) => l.depth === depth);
   props.push({
-    x: spawn.x,
-    y: Math.max(2, spawn.y - 2),
-    label: depth === 1 ? 'FL-01 // BREACH LOBBY' : `LIFT ↓ FL-0${depth - 1}`,
+    x: 4,
+    y: 15,
+    label: `MAIN LIFT (${curLayerInfo?.code || `FL-0${depth}`}) [E]`,
     color: '#34d399',
   });
 
+  let ascentCab = null;
   if (depth < biome.maxDepth) {
-    setTile(farRoom.cx, farRoom.cy, TILES.STAIRS_DOWN);
+    ascentCab = carveElevatorCab({
+      cx: 52,
+      cy: 18,
+      doorSide: 'west',
+      role: 'ascent',
+      id: 'elev_ascent',
+      setTile,
+      elevators,
+    });
+    setTile(49, 18, TILES.BUILDING_FLOOR);
+    const nextLayerInfo = building.layers.find((l) => l.depth === depth + 1);
     props.push({
-      x: farRoom.cx,
-      y: farRoom.y + 1,
-      label: isConduitSubdeck ? `LIFT ↓ SUB-0${depth + 1}` : `TOWER LIFT ↑ FL-0${depth + 1}`,
+      x: 50,
+      y: 15,
+      label: `EXPRESS LIFT ${building.goesDown ? '↓' : '↑'} ${nextLayerInfo?.code || `FL-0${depth + 1}`} [E]`,
       color: '#22d3ee',
     });
   } else {
-    setTile(farRoom.cx, farRoom.cy, TILES.CHEST);
+    // Top Layer Penthouse / Abyssal Vault Cache!
+    setTile(48, 17, TILES.CHEST);
+    setTile(48, 19, TILES.CHEST);
+    setTile(50, 18, TILES.CHEST);
+    setTile(49, 15, TILES.SECURITY_DESK);
     props.push({
-      x: farRoom.cx,
-      y: farRoom.y + 1,
-      label: 'PENTHOUSE VAULT',
+      x: 48,
+      y: 15,
+      label: isConduitSubdeck ? 'ABYSSAL DATA VAULT' : 'PENTHOUSE VAULT',
       color: '#fbbf24',
     });
   }
@@ -428,23 +654,23 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
   for (const r of termRooms) {
     const tx = r.x + 1;
     const ty = r.y + 1;
-    if (getTile(tx, ty) === TILES.FLOOR) setTile(tx, ty, TILES.TERMINAL);
+    if (isOpenFloor(getTile(tx, ty))) setTile(tx, ty, TILES.TERMINAL);
   }
 
   const chestRooms = rng.shuffle(suiteRooms.slice()).slice(0, rng.int(2, 4));
   for (const r of chestRooms) {
     const cx = Math.max(r.x + 1, r.x + r.w - 2);
     const cy = Math.max(r.y + 1, r.y + r.h - 2);
-    if (getTile(cx, cy) === TILES.FLOOR) setTile(cx, cy, TILES.CHEST);
+    if (isOpenFloor(getTile(cx, cy))) setTile(cx, cy, TILES.CHEST);
   }
 
-  // 7. POPULATE TOWER WITH GANGOON SQUADS!
+  // 7. POPULATE TOWER LAYER WITH GANGOON / CORP SQUADS!
   const effectiveTier = Math.min(5, district.tier + (depth - 1));
   const enemyPool = biome.enemies.length ? biome.enemies : ['scav_punk'];
 
   const trySpawnEnemy = (ex, ey, forceTplId = null) => {
-    if (getTile(ex, ey) !== TILES.FLOOR || isInsideSafeOutpost(ex, ey)) return false;
-    if (Math.hypot(ex - spawn.x, ey - spawn.y) < 7) return false;
+    if (!isOpenFloor(getTile(ex, ey)) || isInsideSafeOutpost(ex, ey)) return false;
+    if (Math.hypot(ex - spawn.x, ey - spawn.y) < 8) return false;
     if (enemies.some((en) => en.x === ex && en.y === ey)) return false;
     if (npcs.some((n) => n.x === ex && n.y === ey)) return false;
     const tplId = forceTplId || rng.pick(enemyPool);
@@ -452,7 +678,6 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
     return true;
   };
 
-  // Squads holding each tower suite (1-3 gangoons per room)
   for (const r of suiteRooms) {
     const count = rng.int(1, 2) + (rng.chance(0.45 + depth * 0.1) ? 1 : 0);
     for (let e = 0; e < count; e++) {
@@ -464,26 +689,24 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
     if (rng.chance(0.45)) {
       const ix = rng.int(r.x + 1, Math.max(r.x + 1, r.x + r.w - 2));
       const iy = rng.int(r.y + 1, Math.max(r.y + 1, r.y + r.h - 2));
-      if (getTile(ix, iy) === TILES.FLOOR) {
+      if (isOpenFloor(getTile(ix, iy))) {
         const drops = generateLootDrop(rng, effectiveTier, false);
         for (const it of drops) items.push({ x: ix, y: iy, item: it });
       }
     }
   }
 
-  // Patrol gangoons holding the central atrium corridor & Elevator Bank security detail!
+  // Patrol squads holding the central atrium corridor & East Express Lift foyer!
   for (const [ax, ay] of [
-    [19, 18], [26, 17], [34, 19], [41, 18], [47, 16], [47, 20],
+    [19, 18], [26, 17], [34, 19], [41, 18], [46, 16], [46, 20],
   ]) {
-    if (biome.corpHQ && (ax === 26 || ax === 47)) {
-      // Corporate HQ heavily armored perimeter auto-turrets & reinforced plating!
+    if (biome.corpHQ && (ax === 26 || ax === 46)) {
       trySpawnEnemy(ax, ay, 'auto_turret');
     } else if (rng.chance(0.65)) {
       trySpawnEnemy(ax, ay);
     }
   }
 
-  // Corporate HQ Fortress Reinforcement: heavier armor & shields scaling by floor depth
   if (biome.corpHQ) {
     for (const en of enemies) {
       if (en.faction === 'omnicorp' || en.tier >= 3) {
@@ -494,11 +717,11 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
     }
   }
 
-  // Boss spawn on Floor 2 of Boss Districts (guarding the Executive/Gang Penthouse Lift!)
+  // Boss spawn on Floor 2 of Boss Districts (guarding the Express Elevator Foyer!)
   if (district.hasBoss && district.bossId && depth === 2) {
-    const bx = Math.min(width - 2, farRoom.cx - 1);
-    const by = farRoom.cy;
-    setTile(bx, by, TILES.FLOOR);
+    const bx = 47;
+    const by = 18;
+    setTile(bx, by, TILES.BUILDING_FLOOR);
     const idx = enemies.findIndex((e) => e.x === bx && e.y === by);
     if (idx !== -1) enemies.splice(idx, 1);
     enemies.push(instantiateEnemy(district.bossId, bx, by, depth, rng));
@@ -510,6 +733,8 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
     wy,
     depth,
     biomeId: biome.id,
+    building,
+    elevators,
     name: `${district.name} — ${getLayerName(biome.id, depth)}`,
     tier: effectiveTier,
     safe: false,
@@ -524,12 +749,12 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
     npcs,
     props,
     spawn,
-    stairsDown: depth < biome.maxDepth ? { x: farRoom.cx, y: farRoom.cy } : null,
+    stairsDown: ascentCab ? { x: ascentCab.cx, y: ascentCab.cy } : null,
   };
 }
 
-// === DISTRICT STREET FLOOR (FLOOR 1 OF EVERY MAP — VENDORS, MISSIONS & TOWER BREACH LIFT!) ===
-function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fireTurns, items, enemies, npcs, props, district, biome, wx, wy, depth, setTile, getTile, rng }) {
+// === DISTRICT STREET FLOOR (FLOOR 1 OF EVERY MAP — REAL BUILDINGS, ENTRANCE GUARDS & LOBBY ELEVATORS!) ===
+function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fireTurns, items, enemies, npcs, props, elevators, building, district, biome, wx, wy, depth, setTile, getTile, rng }) {
   tiles.fill(TILES.WALL);
 
   // Outer neon street perimeter
@@ -542,9 +767,9 @@ function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fir
     setTile(width - 1, y, TILES.WALL_NEON);
   }
 
-  // Open Neon Street Plaza & Sidewalks (x=4..51, y=4..33)
-  for (let y = 4; y <= 33; y++) {
-    for (let x = 4; x <= 51; x++) {
+  // Open Neon Street Plaza & Sidewalks (x=3..52, y=2..34)
+  for (let y = 2; y <= 34; y++) {
+    for (let x = 3; x <= 52; x++) {
       setTile(x, y, TILES.FLOOR);
     }
   }
@@ -560,24 +785,6 @@ function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fir
   // Seamless N/S/E/W Street Gates
   carveBorderStreetGates({ wx, wy, width, height, setTile, getTile, props });
 
-  const buildStorefront = (bx, by, bw, bh, doorSide) => {
-    for (let y = by; y < by + bh; y++) {
-      for (let x = bx; x < bx + bw; x++) {
-        const edge = x === bx || x === bx + bw - 1 || y === by || y === by + bh - 1;
-        setTile(x, y, edge ? TILES.GLASS_WALL : TILES.FLOOR);
-      }
-    }
-    const mx = bx + Math.floor(bw / 2);
-    if (doorSide === 'south') {
-      setTile(mx - 1, by + bh - 1, TILES.DOOR_OPEN);
-      setTile(mx, by + bh - 1, TILES.DOOR_OPEN);
-    }
-    if (doorSide === 'north') {
-      setTile(mx - 1, by, TILES.DOOR_OPEN);
-      setTile(mx, by, TILES.DOOR_OPEN);
-    }
-  };
-
   // Pick biome-appropriate fallback vendor templates for local street shops
   const fallbackRipperId = biome.id === 'spire' ? 'doc_architect' : biome.id === 'foundry' ? 'doc_butcher9' : biome.id === 'sewers' ? 'doc_kora' : 'doc_vex';
   const fallbackGunId = biome.id === 'spire' ? 'null_pointer' : biome.id === 'foundry' ? 'garrick_foundry' : biome.id === 'sewers' ? 'sable_ballistics' : 'kestrel_arms';
@@ -586,11 +793,11 @@ function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fir
   const namedGun = npcs.find((n) => n.role === 'gunrunner');
   const namedFixer = npcs.find((n) => n.role === 'fixer');
 
-  // NW Storefront: Street Ripperdoc Clinic (sized 6..19 x 5..13 so named NPC coords 7..16, 8..11 fit inside!)
-  buildStorefront(6, 5, 14, 9, 'south');
+  // NW Building: Street Ripperdoc Clinic (x=5..18, y=5..13 -> keeps named NPC coords 7..16, 8..11 safely inside!)
+  buildRealStorefront({ bx: 5, by: 5, bw: 14, bh: 9, doorSide: 'south', setTile });
   setTile(12, 8, TILES.RIPPER_CHAIR);
   const ripperLabel = namedRipper ? `${namedRipper.name.toUpperCase()} // RIPPERDOC` : 'STREET RIPPERDOC CLINIC';
-  props.push({ x: 13, y: 6, label: ripperLabel, color: namedRipper?.color || '#22d3ee' });
+  props.push({ x: 12, y: 6, label: ripperLabel, color: namedRipper?.color || '#22d3ee' });
 
   if (!namedRipper) {
     const docNames = ['Doc Jin', 'Chrome-Saw', 'Med-Tech V', 'Dr. Soren', 'Doc Kazuo'];
@@ -625,11 +832,11 @@ function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fir
     });
   }
 
-  // NE Storefront: Street Arms Dealer & Contraband Fence
-  buildStorefront(36, 5, 14, 9, 'south');
-  setTile(43, 8, TILES.SHOP_KIOSK);
+  // NE Building: Street Arms Dealer & Contraband Fence (x=37..50, y=5..13)
+  buildRealStorefront({ bx: 37, by: 5, bw: 14, bh: 9, doorSide: 'south', setTile });
+  setTile(44, 8, TILES.SHOP_KIOSK);
   const gunLabel = namedGun ? `${namedGun.name.toUpperCase()} // ARMS & FENCE` : 'ARMS DEALER // CONTRABAND FENCE';
-  props.push({ x: 43, y: 6, label: gunLabel, color: namedGun?.color || '#fbbf24' });
+  props.push({ x: 44, y: 6, label: gunLabel, color: namedGun?.color || '#fbbf24' });
 
   if (!namedGun) {
     const gunNames = ['Viktor Arms', 'Rico Surplus', 'Tasha Iron', 'Goro Ballistics', 'Mags Dealer'];
@@ -648,11 +855,11 @@ function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fir
       openHoursText: '24/7 Street Counter',
       isNpc: true,
       isAlly: true,
-      x: 41,
+      x: 42,
       y: 9,
-      fx: 41.5,
+      fx: 42.5,
       fy: 9.5,
-      targetX: 41,
+      targetX: 42,
       targetY: 9,
       activity: 'Dealing Firearms & Fencing Contraband',
       openForBusiness: true,
@@ -664,10 +871,10 @@ function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fir
     });
   }
 
-  // SW Storefront: District Mission Fixer & Bounty Board
-  buildStorefront(6, 23, 14, 9, 'north');
+  // SW Building: District Mission Fixer & Bounty Board (x=5..18, y=23..31)
+  buildRealStorefront({ bx: 5, by: 23, bw: 14, bh: 9, doorSide: 'north', setTile });
   setTile(12, 26, TILES.FIXER_TERM);
-  props.push({ x: 13, y: 31, label: 'MISSIONS & BOUNTY FIXER', color: '#f472b6' });
+  props.push({ x: 12, y: 31, label: 'MISSIONS & BOUNTY FIXER', color: '#f472b6' });
 
   if (!namedFixer) {
     const fixNames = ['Fixer Dex', 'Broker Vera', 'Handler Zero', 'Fixer Kael', 'Info-Broker Lin'];
@@ -702,10 +909,10 @@ function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fir
     });
   }
 
-  // SE Storefront: Gunsmith & Weapon Mod Bay
-  buildStorefront(36, 23, 14, 9, 'north');
-  setTile(43, 26, TILES.TINKER_BENCH);
-  props.push({ x: 43, y: 31, label: 'GUNSMITH // WEAPON MODS', color: '#34d399' });
+  // SE Building: Gunsmith & Weapon Mod Bay (x=37..50, y=23..31)
+  buildRealStorefront({ bx: 37, by: 23, bw: 14, bh: 9, doorSide: 'north', setTile });
+  setTile(44, 26, TILES.TINKER_BENCH);
+  props.push({ x: 44, y: 31, label: 'GUNSMITH // WEAPON MODS', color: '#34d399' });
   npcs.push({
     uid: `npc_local_gunsmith_${wx}_${wy}`,
     npcId: 'mina_gunsmith',
@@ -720,11 +927,11 @@ function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fir
     openHoursText: '24/7 Mod Counter',
     isNpc: true,
     isAlly: true,
-    x: 41,
+    x: 42,
     y: 26,
-    fx: 41.5,
+    fx: 42.5,
     fy: 26.5,
-    targetX: 41,
+    targetX: 42,
     targetY: 26,
     activity: 'Selling Weapon & Armor Mods',
     openForBusiness: true,
@@ -767,23 +974,15 @@ function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fir
     desc: 'Hot Synth-Ramen patches HP and flushes Heat before you breach the tower.',
   });
 
-  // Prominent Center-North MEGABLOCK TOWER BREACH ELEVATOR!
-  setTile(27, 14, TILES.STAIRS_DOWN);
-  props.push({
-    x: 27,
-    y: 12,
-    label: biome.corpHQ
-      ? `ARMORED CORP HQ ↑ FL-02 [E] (AV 9–14 • ENDGAME)`
-      : `TOWER BREACH ↑ FL-02 [E] (${district.hasBoss ? 'BOSS TOWER' : `TIER ${district.tier}`})`,
-    color: biome.corpHQ ? '#ff3b5c' : biome.color || '#ff3b5c',
-  });
+  // Centerpiece ACTUAL MULTI-LAYER BUILDING with Ground Lobby, Enclosed 3x3 Elevator Cab & 2 Entrance Guards!
+  const mainBldg = buildMainStreetBuilding({ wx, wy, district, biome, building, setTile, props, elevators, npcs, rng });
 
-  // Biome atmospheric street details (neon pillars, wet puddles / coolant channels)
-  for (const [px, py] of [[22, 13], [32, 13], [22, 21], [32, 21]]) {
+  // Atmospheric plaza neon streetlamps & wet puddles
+  for (const [px, py] of [[21, 21], [33, 21]]) {
     setTile(px, py, TILES.WALL_NEON);
   }
   if (biome.id === 'sewers' || biome.id === 'slums') {
-    for (const [wxp, wyp] of [[22, 15], [22, 16], [32, 15], [32, 16]]) {
+    for (const [wxp, wyp] of [[20, 16], [20, 17], [34, 16], [34, 17]]) {
       setTile(wxp, wyp, TILES.WATER);
     }
   }
@@ -796,6 +995,9 @@ function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fir
     wy,
     depth,
     biomeId: biome.id,
+    building,
+    buildingBounds: mainBldg.bounds,
+    elevators,
     name: `${district.name} — ${getLayerName(biome.id, depth)}`,
     tier: district.tier,
     safe: true,
@@ -810,12 +1012,12 @@ function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fir
     npcs,
     props,
     spawn: { x: 27, y: 18 },
-    stairsDown: { x: 27, y: 14 },
+    stairsDown: { x: mainBldg.cab.cx, y: mainBldg.cab.cy },
   };
 }
 
 // === RUST MARKET BOULEVARD (1,1 — LAYER 1 STREET LEVEL) ===
-function buildRustMarketStreet({ width, height, tiles, explored, visible, fireTurns, items, enemies, npcs, props, district, biome, wx, wy, depth, setTile, getTile }) {
+function buildRustMarketStreet({ width, height, tiles, explored, visible, fireTurns, items, enemies, npcs, props, elevators, building, district, biome, wx, wy, depth, setTile, getTile, rng }) {
   tiles.fill(TILES.WALL);
 
   // Outer perimeter neon walls
@@ -828,9 +1030,9 @@ function buildRustMarketStreet({ width, height, tiles, explored, visible, fireTu
     setTile(width - 1, y, TILES.WALL_NEON);
   }
 
-  // Open sprawling city plaza + street blocks (x=4..51, y=4..33)
-  for (let y = 4; y <= 33; y++) {
-    for (let x = 4; x <= 51; x++) {
+  // Open sprawling city plaza + street blocks (x=3..52, y=2..34)
+  for (let y = 2; y <= 34; y++) {
+    for (let x = 3; x <= 52; x++) {
       setTile(x, y, TILES.FLOOR);
     }
   }
@@ -850,54 +1052,35 @@ function buildRustMarketStreet({ width, height, tiles, explored, visible, fireTu
   props.push({ x: 8, y: GATE_MID_Y - 3, label: '← SCRAPHEAP ROW', color: '#fb7185' });
   props.push({ x: width - 9, y: GATE_MID_Y - 3, label: 'CHROME BAZAAR →', color: '#fb7185' });
 
-  const buildStorefront = (bx, by, bw, bh, doorSide) => {
-    for (let y = by; y < by + bh; y++) {
-      for (let x = bx; x < bx + bw; x++) {
-        const edge = x === bx || x === bx + bw - 1 || y === by || y === by + bh - 1;
-        setTile(x, y, edge ? TILES.GLASS_WALL : TILES.FLOOR);
-      }
-    }
-    const mx = bx + Math.floor(bw / 2);
-    if (doorSide === 'south') {
-      setTile(mx - 1, by + bh - 1, TILES.DOOR_OPEN);
-      setTile(mx, by + bh - 1, TILES.DOOR_OPEN);
-    }
-    if (doorSide === 'north') {
-      setTile(mx - 1, by, TILES.DOOR_OPEN);
-      setTile(mx, by, TILES.DOOR_OPEN);
-    }
-  };
-
-  // NW: Doc Vex Street Ripperdoc Clinic
-  buildStorefront(8, 6, 12, 9, 'south');
+  // NW Building: Doc Vex Street Ripperdoc Clinic (x=6..18, y=6..14 -> doc_vex at 14,10 fits cleanly inside!)
+  buildRealStorefront({ bx: 6, by: 6, bw: 13, bh: 9, doorSide: 'south', setTile });
   setTile(12, 9, TILES.RIPPER_CHAIR);
-  props.push({ x: 14, y: 7, label: 'DOC VEX // RIPPERDOC', color: '#22d3ee' });
+  props.push({ x: 12, y: 7, label: 'DOC VEX // RIPPERDOC', color: '#22d3ee' });
 
-  // NE: Kestrel Arms & Surplus
-  buildStorefront(36, 6, 12, 9, 'south');
+  // NE Building: Kestrel Arms & Surplus (x=37..49, y=6..14 -> kestrel_arms at 41,10 fits cleanly inside!)
+  buildRealStorefront({ bx: 37, by: 6, bw: 13, bh: 9, doorSide: 'south', setTile });
   setTile(43, 9, TILES.SHOP_KIOSK);
-  props.push({ x: 42, y: 7, label: 'KESTREL // STREET ARMS', color: '#fbbf24' });
+  props.push({ x: 43, y: 7, label: 'KESTREL // STREET ARMS', color: '#fbbf24' });
 
-  // SW: Fixer Nyx Booth + Backroom Hab-Bunks
-  buildStorefront(8, 22, 12, 9, 'north');
+  // SW Building: Fixer Nyx Booth + Backroom Hab-Bunks (x=6..18, y=22..30)
+  buildRealStorefront({ bx: 6, by: 22, bw: 13, bh: 9, doorSide: 'north', setTile });
   setTile(12, 24, TILES.FIXER_TERM);
-  props.push({ x: 14, y: 30, label: 'FIXER NYX // LOUNGE', color: '#f472b6' });
+  props.push({ x: 12, y: 30, label: 'FIXER NYX // LOUNGE', color: '#f472b6' });
 
-  // SE: Mina Chen Gunsmith & Weapon Mod Bay
-  buildStorefront(36, 22, 12, 9, 'north');
+  // SE Building: Mina Chen Gunsmith & Weapon Mod Bay (x=37..49, y=22..30)
+  buildRealStorefront({ bx: 37, by: 22, bw: 13, bh: 9, doorSide: 'north', setTile });
   setTile(43, 24, TILES.TINKER_BENCH);
-  props.push({ x: 42, y: 30, label: 'MINA // WEAPON MODS', color: '#34d399' });
+  props.push({ x: 43, y: 30, label: 'MINA // WEAPON MODS', color: '#34d399' });
 
   // Center-South: Open-Air NEON NOODLE BAR (where NPCs walk for meals!)
   for (let x = 25; x <= 29; x++) setTile(x, 23, TILES.NOODLE_BAR);
   props.push({ x: 27, y: 22, label: 'RIKU // NEON NOODLES', color: '#fb923c' });
 
-  // Central Street Elevator Down -> Layer 2: Rust Undercity Night-Market!
-  setTile(27, 15, TILES.STAIRS_DOWN);
-  props.push({ x: 27, y: 13, label: 'LIFT ↓ UNDERCITY (L2)', color: '#c084fc' });
+  // Center-North: ACTUAL RUST UNDERCITY LIFT HOUSE Building + Enclosed Elevator Cab + Entrance Guards!
+  const mainBldg = buildMainStreetBuilding({ wx, wy, district, biome, building, setTile, props, elevators, npcs, rng });
 
-  // Decorative neon streetlamps/pillars along central square
-  for (const [px, py] of [[22, 14], [32, 14], [22, 20], [32, 20]]) {
+  // Decorative neon streetlamps along central square
+  for (const [px, py] of [[21, 20], [33, 20]]) {
     setTile(px, py, TILES.WALL_NEON);
   }
 
@@ -913,6 +1096,9 @@ function buildRustMarketStreet({ width, height, tiles, explored, visible, fireTu
     wy,
     depth,
     biomeId: biome.id,
+    building,
+    buildingBounds: mainBldg.bounds,
+    elevators,
     name: `${district.name} — ${getLayerName(biome.id, depth)}`,
     tier: 1,
     safe: true,
@@ -927,34 +1113,42 @@ function buildRustMarketStreet({ width, height, tiles, explored, visible, fireTu
     npcs,
     props,
     spawn: { x: 27, y: 18 },
-    stairsDown: { x: 27, y: 15 },
+    stairsDown: { x: mainBldg.cab.cx, y: mainBldg.cab.cy },
   };
 }
 
-// === RUST UNDERCITY NIGHT-MARKET (1,1 — LAYER 2 BENEATH RUST MARKET!) ===
-function buildUndercityMarket({ width, height, tiles, explored, visible, fireTurns, items, enemies, npcs, props, district, biome, wx, wy, depth, setTile }) {
-  tiles.fill(TILES.WALL_NEON);
+// === RUST UNDERCITY NIGHT-MARKET (1,1 — B1 BENEATH RUST MARKET!) ===
+function buildUndercityMarket({ width, height, tiles, explored, visible, fireTurns, items, enemies, npcs, props, elevators, building, district, biome, wx, wy, depth, setTile }) {
+  tiles.fill(TILES.BUILDING_WALL);
 
   // Carve subterranean neon-lit market cavern
-  for (let y = 6; y <= 32; y++) {
+  for (let y = 6; y <= 33; y++) {
     for (let x = 8; x <= 47; x++) {
-      setTile(x, y, TILES.FLOOR);
+      setTile(x, y, TILES.BUILDING_FLOOR);
     }
   }
 
   // Decorative subterranean coolant channels flanking the central walkway
   for (let y = 10; y <= 28; y++) {
-    if (y !== 18 && y !== 19) {
-      setTile(24, y, TILES.WATER);
-      setTile(30, y, TILES.WATER);
+    if (y !== 19 && y !== 20 && y !== 21) {
+      setTile(23, y, TILES.WATER);
+      setTile(31, y, TILES.WATER);
     }
   }
 
   const buildAlcove = (bx, by, bw, bh, doorSide) => {
     for (let y = by; y < by + bh; y++) {
       for (let x = bx; x < bx + bw; x++) {
-        const edge = x === bx || x === bx + bw - 1 || y === by || y === by + bh - 1;
-        setTile(x, y, edge ? TILES.GLASS_WALL : TILES.FLOOR);
+        const isTop = y === by;
+        const isBot = y === by + bh - 1;
+        const isLeft = x === bx;
+        const isRight = x === bx + bw - 1;
+        const isFront = (doorSide === 'east' && isRight) || (doorSide === 'west' && isLeft) || (doorSide === 'south' && isBot);
+        if (isTop || isBot || isLeft || isRight) {
+          setTile(x, y, isFront ? TILES.GLASS_WALL : TILES.BUILDING_WALL);
+        } else {
+          setTile(x, y, TILES.BUILDING_FLOOR);
+        }
       }
     }
     const mx = bx + Math.floor(bw / 2);
@@ -980,12 +1174,29 @@ function buildUndercityMarket({ width, height, tiles, explored, visible, fireTur
   setTile(41, 13, TILES.SHOP_KIOSK);
   props.push({ x: 39, y: 9, label: 'NULL-POINTER // BLACK-OPS ARMS', color: '#22d3ee' });
 
-  // Elevators: UP to Rust Market Street (L1), DOWN to Deep Undercity Combat Tunnels (L3)!
-  setTile(27, 15, TILES.STAIRS_UP);
-  props.push({ x: 27, y: 13, label: 'LIFT ↑ RUST MARKET STREET', color: '#34d399' });
+  // North Enclosed 3x3 Elevator Cab (centered at 27, 15 -> connects to Street FL-01 & B2!)
+  const mainCab = carveElevatorCab({
+    cx: 27,
+    cy: 15,
+    doorSide: 'south',
+    role: 'main',
+    id: 'elev_undercity_main',
+    setTile,
+    elevators,
+  });
+  props.push({ x: 27, y: 12, label: 'MAIN LIFT ↑ STREET / ↓ B2 [E]', color: '#34d399' });
 
-  setTile(27, 30, TILES.STAIRS_DOWN);
-  props.push({ x: 27, y: 28, label: 'LIFT ↓ DEEP TUNNELS (L3)', color: '#fb7185' });
+  // South Enclosed 3x3 Deep-Tunnel Express Elevator Cab (centered at 27, 30 -> connects to B2!)
+  const deepCab = carveElevatorCab({
+    cx: 27,
+    cy: 30,
+    doorSide: 'north',
+    role: 'ascent',
+    id: 'elev_undercity_deep',
+    setTile,
+    elevators,
+  });
+  props.push({ x: 27, y: 27, label: 'EXPRESS LIFT ↓ DEEP TUNNELS (B2) [E]', color: '#fb7185' });
 
   explored.fill(1);
 
@@ -995,6 +1206,8 @@ function buildUndercityMarket({ width, height, tiles, explored, visible, fireTur
     wy,
     depth,
     biomeId: biome.id,
+    building,
+    elevators,
     name: `${district.name} — ${getLayerName(biome.id, depth)}`,
     tier: 2,
     safe: true,
@@ -1008,8 +1221,8 @@ function buildUndercityMarket({ width, height, tiles, explored, visible, fireTur
     enemies,
     npcs,
     props,
-    spawn: { x: 27, y: 16 },
-    stairsDown: { x: 27, y: 30 },
+    spawn: { x: mainCab.cx, y: mainCab.cy },
+    stairsDown: { x: deepCab.cx, y: deepCab.cy },
   };
 }
 

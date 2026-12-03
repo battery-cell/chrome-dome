@@ -495,4 +495,134 @@ test('Living Megacity: Seamless Street Gates, Multi-Layer Undercity, Scheduled N
   assert.ok(restored.getVendorStock('doc_architect').length > 0);
 });
 
+test('Reworked Buildings: Physical Multi-Layer Buildings, Wait-Inside Elevators & Entrance Guards', () => {
+  const g = new Game({ archetypeId: 'samurai', seed: 909 });
+
+  // 1. Verify Street Floors have real architectural buildings (not single-tile holes!)
+  assert.equal(g.travelWorld(2, 1), true); // Chrome Bazaar Ruins (Slums Boss Tower)
+  const streetSec = g.currentSector;
+  assert.ok(streetSec.building && streetSec.building.layers.length >= 4, 'Building has 4 distinct layers');
+  assert.ok(streetSec.elevators && streetSec.elevators.length >= 1, 'Street building contains an enclosed 3x3 elevator cab');
+  assert.ok(streetSec.tiles.includes(TILES.BUILDING_WALL), 'Street building has exterior BUILDING_WALL facade');
+  assert.ok(streetSec.tiles.includes(TILES.BUILDING_FLOOR), 'Street building has interior BUILDING_FLOOR lobby');
+  assert.ok(streetSec.tiles.includes(TILES.ELEVATOR_WALL), 'Elevator has reinforced ELEVATOR_WALL shaft');
+  assert.ok(streetSec.tiles.includes(TILES.ELEVATOR_FLOOR), 'Elevator has walkable ELEVATOR_FLOOR cab');
+  assert.ok(streetSec.tiles.includes(TILES.ELEVATOR_DOOR), 'Elevator has sliding ELEVATOR_DOOR');
+  assert.ok(streetSec.tiles.includes(TILES.ELEVATOR_PANEL), 'Elevator has interactive ELEVATOR_PANEL');
+  assert.ok(streetSec.tiles.includes(TILES.SECURITY_DESK), 'Ground lobby has a SECURITY_DESK');
+
+  // 2. Verify 2 Building Entrance Guards flank the doors & bark "bugger off" when you get too close!
+  const guards = streetSec.npcs.filter((n) => n.isGuard);
+  assert.equal(guards.length, 2, 'Two guards flank the building entrance');
+  const guard0 = guards[0];
+  assert.equal(guard0.cleared, false);
+
+  // Move player close to guard0 and trigger real-time proximity check
+  g.player.x = guard0.x;
+  g.player.y = guard0.y + 1;
+  g.player.fx = guard0.fx;
+  g.player.fy = guard0.fy + 1.4;
+  g.drainEvents();
+  g.updateRealtime(0.05, {});
+  assert.ok(guard0.speechText && guard0.speechText.length > 0, 'Guard barks a warning when player gets too close');
+  assert.ok(guard0.speechTimer > 0, 'Guard speech bubble timer active');
+  assert.ok(guard0.warningLevel >= 1, 'Guard warning level escalated');
+  assert.ok(g.drainEvents().some((e) => e.type === 'sound' && e.name === 'guard_bark'), 'Guard bark SFX emitted');
+
+  // Getting right in the guard's face after warning triggers a shove-back!
+  guard0.barkCooldown = 0;
+  g.player.fx = guard0.fx;
+  g.player.fy = guard0.fy + 1.0;
+  const beforeShoveFy = g.player.fy;
+  g.updateRealtime(0.05, {});
+  assert.ok(g.player.fy > beforeShoveFy, 'Guard physically shoves player back when crowding their personal space');
+
+  // 3. Talk to Entrance Guard & Bribe to clear perimeter + disable FL-02 lasers!
+  g.drainEvents();
+  assert.equal(g.talkToNpc(guard0), true, 'Can talk to building entrance guard');
+  assert.equal(g.activeGuardUid, guard0.uid);
+  assert.ok(g.drainEvents().some((e) => e.type === 'openModal' && e.modal === 'dialogue'));
+
+  g.player.eddies = 200;
+  const bribeRes = g.bribeGuard(guard0.uid);
+  assert.equal(bribeRes.ok, true, 'Bribing guard succeeds');
+  assert.equal(guard0.cleared, true, 'Guard stops hassling player after bribe');
+  assert.equal(guards[1].cleared, true, 'Partner guard also clears entrance');
+
+  // Test Intimidate & Bluff on another building's guards (OmniCorp Foundry 4,2)
+  assert.equal(g.travelWorld(4, 2), true);
+  const corpGuard = g.currentSector.npcs.find((n) => n.isGuard);
+  assert.ok(corpGuard, 'Foundry HQ has armored entrance guards');
+  g.player.stats.STR = 24;
+  assert.equal(g.intimidateGuard(corpGuard.uid).ok, true, 'High STR/chrome intimidates entrance guard');
+  assert.equal(corpGuard.cleared, true);
+
+  // Return to Chrome Bazaar Ruins (2,1) and test Full Wait-Inside-The-Elevator Ride!
+  assert.equal(g.travelWorld(2, 1), true);
+  const lobbyCab = g.currentSector.elevators[0];
+  g.player.x = lobbyCab.cx;
+  g.player.y = lobbyCab.cy;
+  g.player.fx = lobbyCab.cx + 0.5;
+  g.player.fy = lobbyCab.cy + 0.5;
+
+  // Pressing [E] inside elevator cab opens the Floor Selector modal!
+  g.drainEvents();
+  assert.equal(g.interactNearby(), true);
+  assert.ok(g.drainEvents().some((e) => e.type === 'openModal' && e.modal === 'elevator'), 'Interacting inside elevator opens Floor Selector');
+
+  // Check initial floor unlock state: FL-01 & FL-02 unlocked, FL-03 locked from lobby until reached!
+  const lobbyFloors = g.getAvailableElevatorFloors(lobbyCab);
+  assert.equal(lobbyFloors.find((f) => f.depth === 2).unlocked, true);
+  assert.equal(lobbyFloors.find((f) => f.depth === 3).unlocked, false);
+
+  // Start animated Wait-Inside-Elevator ride from FL-01 -> FL-02!
+  g.drainEvents();
+  assert.equal(g.startElevatorRide(2), true);
+  assert.equal(g.elevatorState.phase, 'closing', 'Elevator starts in doors-closing phase');
+
+  // Step through doors closing (~0.5s) -> enters traveling phase with sealed door!
+  for (let i = 0; i < 12; i++) g.updateRealtime(0.05, {});
+  assert.equal(g.elevatorState.phase, 'traveling', 'Elevator transitions to traveling phase while player waits inside');
+  assert.equal(g.isElevatorDoorClosed(lobbyCab.doorX, lobbyCab.doorY), true, 'Elevator door is physically sealed while moving');
+  assert.equal(g.isWalkable(lobbyCab.doorX, lobbyCab.doorY), false, 'Cannot walk out of moving elevator cab');
+
+  // Player can still move around inside the 3x3 cab while waiting!
+  const midRideFx = g.player.fx;
+  g.updateRealtime(0.05, { moveX: 1, moveY: 0 });
+  assert.ok(g.player.fx > midRideFx, 'Player can move slightly inside the elevator cab while waiting');
+
+  // Finish traveling (~1.6s) -> switches to FL-02, plays DING, enters opening phase!
+  let sawDing = false;
+  for (let i = 0; i < 40; i++) {
+    g.updateRealtime(0.05, {});
+    if (g.drainEvents().some((e) => e.type === 'sound' && e.name === 'elevator_ding')) sawDing = true;
+    if (g.elevatorState?.phase === 'opening') break;
+  }
+  assert.equal(sawDing, true, 'Elevator arrival DING played');
+  assert.equal(g.currentDepth, 2, 'Arrived on Building Layer 2 (FL-02)');
+  assert.equal(g.elevatorState?.phase, 'opening', 'Elevator doors opening on FL-02');
+
+  // Finish doors opening (~0.55s) -> elevatorState clears cleanly & FL-02 lasers were disabled by bribe!
+  for (let i = 0; i < 15; i++) g.updateRealtime(0.05, {});
+  assert.equal(g.elevatorState, null, 'Elevator ride completes cleanly');
+  assert.equal(g.currentSector.tiles.includes(TILES.LASER_GATE), false, 'Bribing entrance guard disabled FL-02 laser grids');
+  assert.equal(g.currentSector.elevators.length, 2, 'FL-02 has both West Main Elevator and East Express Ascent Elevator');
+
+  // Step into FL-02 East Express Lift -> FL-03 unlocks & riding reaches FL-03 Hab-Block Deck!
+  const ascentCab = g.currentSector.elevators.find((e) => e.role === 'ascent');
+  g.player.x = ascentCab.cx;
+  g.player.y = ascentCab.cy;
+  g.player.fx = ascentCab.cx + 0.5;
+  g.player.fy = ascentCab.cy + 0.5;
+  assert.equal(g.getAvailableElevatorFloors(ascentCab).find((f) => f.depth === 3).unlocked, true, 'East Express Lift unlocks FL-03');
+  assert.equal(g.startElevatorRide(3, { instant: true }), true);
+  assert.equal(g.currentDepth, 3);
+  assert.equal(g.getMaxUnlockedFloor(2, 1), 3, 'FL-03 permanently unlocked for express travel in this building');
+
+  // Save/Load preserves unlockedFloors & buildingBribed
+  const restored = Game.deserialize(g.serialize());
+  assert.equal(restored.getMaxUnlockedFloor(2, 1), 3);
+  assert.equal(restored.buildingBribed['2,1'], true);
+});
+
 console.log(`\nALL ${passed} SIMULATION TEST SUITES PASSED! ✓`);

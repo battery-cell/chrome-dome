@@ -933,6 +933,37 @@ export class SynthAudio {
         break;
       }
 
+      case 'elevator_door': {
+        // Pneumatic steel elevator doors sliding + mechanical latch
+        noiseBurst({ delay: 0, dur: 0.36, vol: 0.2, filterType: 'bandpass', freqStart: 950, freqEnd: 420, q: 2.2, reverb: 0.28 });
+        bodyTone({ delay: 0.02, dur: 0.28, vol: 0.14, type: 'triangle', fStart: 160, fEnd: 92 });
+        mechClick(0.32, 2200, 0.14, 0.035);
+        break;
+      }
+
+      case 'elevator_hum': {
+        // Deep industrial traction motor & cable hum while waiting inside the moving cab
+        bodyTone({ delay: 0, dur: 1.15, vol: 0.15, type: 'sine', fStart: 64, fEnd: 88, attack: 0.18 });
+        bodyTone({ delay: 0.05, dur: 1.05, vol: 0.08, type: 'triangle', fStart: 128, fEnd: 174, attack: 0.2 });
+        noiseBurst({ delay: 0, dur: 1.1, vol: 0.06, filterType: 'lowpass', freqStart: 380, freqEnd: 520, q: 1.0, attack: 0.15, reverb: 0.2 });
+        break;
+      }
+
+      case 'elevator_ding': {
+        // Crisp resonant metallic arrival bell (classic double harmonic chime!)
+        bodyTone({ delay: 0, dur: 0.55, vol: 0.22, type: 'sine', fStart: 1175, fEnd: 1172, attack: 0.004, reverb: 0.45 });
+        bodyTone({ delay: 0.005, dur: 0.42, vol: 0.1, type: 'triangle', fStart: 2350, fEnd: 2345, attack: 0.004, reverb: 0.35 });
+        bodyTone({ delay: 0.14, dur: 0.52, vol: 0.17, type: 'sine', fStart: 1568, fEnd: 1565, attack: 0.004, reverb: 0.45 });
+        break;
+      }
+
+      case 'guard_bark': {
+        // Gritty comm-squelch + stern low alert bark cue
+        noiseBurst({ delay: 0, dur: 0.045, vol: 0.16, filterType: 'bandpass', freqStart: 1900, freqEnd: 1400, q: 3.5 });
+        bodyTone({ delay: 0.03, dur: 0.11, vol: 0.16, type: 'sawtooth', fStart: 195, fEnd: 120, attack: 0.006 });
+        break;
+      }
+
       case 'death': {
         // Heavy muffled collapse thud + cold flatline tone
         bodyTone({ delay: 0, dur: 0.45, vol: 0.5, type: 'sine', fStart: 95, fEnd: 24, punch: true, reverb: 0.6 });

@@ -6,7 +6,7 @@ import { SynthAudio } from './render/audio.js';
 import { renderHUD, renderInspector } from './ui/hud.js';
 import { ModalManager } from './ui/modals.js';
 import { findPath } from './engine/pathfinding.js';
-import { getTileInfo } from './world/tiles.js';
+import { TILES, getTileInfo } from './world/tiles.js';
 
 const SAVE_KEY = 'chrome_sprawl_save_v1';
 const PREFS_KEY = 'chrome_sprawl_prefs_v1';
@@ -487,6 +487,18 @@ class GameController {
       // Modal hotkeys
       const k = e.key.toLowerCase();
       if (this.modals.isOpen()) {
+        if (this.modals.current === 'elevator' && /^[1-9]$/.test(e.key)) {
+          e.preventDefault();
+          const depth = parseInt(e.key, 10);
+          const floors = this.game.getAvailableElevatorFloors();
+          const f = floors.find((fl) => fl.depth === depth && fl.unlocked && !fl.isCurrent);
+          if (f) {
+            this.modals.close();
+            this.game.startElevatorRide(depth);
+            this.refreshUI();
+          }
+          return;
+        }
         if (k === 'r' && this.modals.current === 'inventory') {
           e.preventDefault();
           if (this.modals.dragPayload?.item) {
@@ -549,14 +561,14 @@ class GameController {
         return;
       }
 
-      // Stairs / Elevators
+      // Stairs / Elevators (run full animated wait-inside-cab ride in live play!)
       if (e.key === '>') {
-        this.game.useStairs('down');
+        this.game.useStairs('down', { animated: true });
         this.refreshUI();
         return;
       }
       if (e.key === '<') {
-        this.game.useStairs('up');
+        this.game.useStairs('up', { animated: true });
         this.refreshUI();
         return;
       }
@@ -624,7 +636,7 @@ class GameController {
         return;
       }
 
-      // Clicking an NPC within talking distance opens conversation immediately!
+      // Clicking an NPC (including Building Entrance Guards!) within talking distance opens conversation immediately!
       const p = this.game.player;
       const clickedNpc = sec.npcs?.find((n) => Math.hypot((n.fx ?? n.x + 0.5) - world.x, (n.fy ?? n.y + 0.5) - world.y) <= 1.0);
       if (clickedNpc && Math.hypot((clickedNpc.fx ?? clickedNpc.x + 0.5) - p.fx, (clickedNpc.fy ?? clickedNpc.y + 0.5) - p.fy) <= 4.5) {
@@ -632,6 +644,20 @@ class GameController {
         this.game.talkToNpc(clickedNpc);
         this.refreshUI();
         return;
+      }
+
+      // Clicking an Elevator Panel (or the cab floor while standing inside!) opens the Floor Selector on any floor!
+      const clickedTile = sec.tiles[tile.y * sec.width + tile.x];
+      if ((clickedTile === TILES.ELEVATOR_PANEL || clickedTile === TILES.ELEVATOR_FLOOR) &&
+          Math.hypot(tile.x + 0.5 - p.fx, tile.y + 0.5 - p.fy) <= 2.6 &&
+          !this.game.elevatorState) {
+        const cab = this.game.getElevatorAt(tile.x, tile.y, sec) || this.game.getElevatorAt(p.x, p.y, sec);
+        if (cab) {
+          this.clearHeldInput();
+          this.game.openElevatorPanel(cab);
+          this.refreshUI();
+          return;
+        }
       }
 
       // On Safe Street Floors, clicking a nearby Lift / Station / Kiosk interacts cleanly

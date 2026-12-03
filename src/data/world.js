@@ -108,29 +108,87 @@ const DISTRICT_NAMES = [
 export function getLayerName(biomeId, depth) {
   if (biomeId === 'hub') {
     if (depth === 1) return 'FL-01 // Street Boulevard';
-    if (depth === 2) return 'L2 // Undercity Night-Market';
-    return `L${depth} // Deep Undercity`;
+    if (depth === 2) return 'B1 // Undercity Night-Market';
+    return `B${depth - 1} // Deep Undercity Tunnels`;
   }
-  if (depth === 1) return 'FL-01 // Street Level';
+  if (depth === 1) return 'FL-01 // Street Plaza & Lobby';
   if (biomeId === 'spire') {
     if (depth === 2) return 'FL-02 // Spire Security Deck';
     if (depth === 3) return 'FL-03 // Executive Atrium';
-    return `FL-0${depth} // Apex Rooftop`;
+    return `FL-0${depth} // Apex Crown Penthouse`;
   }
   if (biomeId === 'foundry') {
-    if (depth === 2) return 'FL-02 // Assembly Floor';
-    if (depth === 3) return 'FL-03 // Security Wing';
+    if (depth === 2) return 'FL-02 // Assembly & Security Floor';
+    if (depth === 3) return 'FL-03 // Munitions & R&D Wing';
     return `FL-0${depth} // Overseer Penthouse`;
   }
   if (biomeId === 'sewers') {
-    if (depth === 2) return 'FL-02 // Conduit Vaults';
-    if (depth === 3) return 'FL-03 // Flooded Server Core';
-    return `FL-0${depth} // Abyssal Data-Crypt`;
+    if (depth === 2) return 'B1 // Coolant Conduit Vaults';
+    if (depth === 3) return 'B2 // Flooded Server Core';
+    return `B${depth - 1} // Abyssal Data-Crypt`;
   }
   // Neon Slums Megablock Towers
-  if (depth === 2) return 'FL-02 // Tower Breach Lobby';
+  if (depth === 2) return 'FL-02 // Security Mezzanine';
   if (depth === 3) return 'FL-03 // Hab-Block Gang Deck';
   return `FL-0${depth} // Gang Penthouse`;
+}
+
+export function getBuildingProfile(district, biome) {
+  const b = biome || BIOMES[district?.biomeId] || BIOMES.slums;
+  const dName = district?.name || b.name;
+  const maxDepth = b.maxDepth || 4;
+  const goesDown = b.id === 'hub' || b.id === 'sewers';
+
+  let buildingName = `${dName} Megablock`;
+  let buildingType = 'MEGABLOCK HAB-TOWER';
+  let guardFaction = 'Chrome Scavs';
+  if (b.id === 'hub') {
+    buildingName = 'Rust Undercity Lift House';
+    buildingType = 'CIVIC SUB-LEVEL TRANSIT';
+    guardFaction = 'Rust Market Watch';
+  } else if (b.id === 'sewers') {
+    buildingName = `${dName} Conduit Station`;
+    buildingType = 'SUB-SURFACE DATA FACILITY';
+    guardFaction = 'Conduit Security';
+  } else if (b.id === 'foundry') {
+    buildingName = `${dName} Foundry Tower`;
+    buildingType = 'OMNICORP ARMORED HQ';
+    guardFaction = 'OmniCorp Security';
+  } else if (b.id === 'spire') {
+    buildingName = `${dName} Spire Tower`;
+    buildingType = 'OMNICORP CITADEL HQ';
+    guardFaction = 'Spire Praetorian Guard';
+  }
+
+  const layers = [];
+  for (let d = 1; d <= maxDepth; d++) {
+    const code = d === 1 ? 'FL-01' : goesDown ? `B${d - 1}` : `FL-0${d}`;
+    const fullName = getLayerName(b.id, d);
+    const shortTitle = fullName.includes('//') ? fullName.split('//')[1].trim() : fullName;
+    const isSafe = d === 1 || (b.id === 'hub' && d === 2);
+    const hasBossHere = !!(district?.hasBoss && d === 2);
+    layers.push({
+      depth: d,
+      code,
+      name: fullName,
+      shortTitle,
+      safe: isSafe,
+      tier: d === 1 ? (district?.tier || b.tier) : Math.min(5, (district?.tier || b.tier) + (d - 1)),
+      hasBoss: hasBossHere,
+      isTop: d === maxDepth,
+    });
+  }
+
+  return {
+    buildingName,
+    buildingType,
+    guardFaction,
+    goesDown,
+    maxDepth,
+    corpHQ: !!b.corpHQ,
+    color: b.corpHQ ? '#ff3b5c' : b.color || '#22d3ee',
+    layers,
+  };
 }
 
 export function createWorldMap() {

@@ -4,8 +4,8 @@ import { CYBERNETICS, CYBERNETIC_SPECS, CYBER_SLOTS } from '../data/cybernetics.
 import { WEAPON_MODS, RARITIES, getItemGridDims } from '../data/items.js';
 import { ARCHETYPES, PERKS, SKILLS } from '../data/classes.js';
 import { FACTIONS, getStandingLabel } from '../data/factions.js';
-import { BIOMES, WORLD_WIDTH, WORLD_HEIGHT } from '../data/world.js';
-import { NPC_DEFINITIONS, getNpcById, getNpcScheduleEntry } from '../data/npcs.js';
+import { BIOMES, WORLD_WIDTH, WORLD_HEIGHT, getBuildingProfile } from '../data/world.js';
+import { NPC_DEFINITIONS, getNpcById, getNpcScheduleEntry, getGuardProfile } from '../data/npcs.js';
 import { getItemSpriteDataURL } from '../render/itemSprites.js';
 import { getPixelSprite } from '../render/pixelart.js';
 import { renderChromeBody, computeBodyProfile, BODY_LOGICAL_W, BODY_LOGICAL_H } from '../render/chromeBody.js';
@@ -94,6 +94,7 @@ export class ModalManager {
       case 'worldmap': this.renderWorldMap(); break;
       case 'shop': this.renderShop(); break;
       case 'dialogue': this.renderDialogue(); break;
+      case 'elevator': this.renderElevator(); break;
       case 'contracts': this.renderContracts(); break;
       case 'skills': this.renderSkills(); break;
       case 'settings': this.renderSettings(); break;
@@ -2199,9 +2200,15 @@ export class ModalManager {
     );
   }
 
-  // === 6b. INTERACTIVE NPC CONVERSATION & SCHEDULE TERMINAL ===
+  // === 6b. INTERACTIVE NPC & BUILDING GUARD CONVERSATION TERMINAL ===
   renderDialogue() {
     const game = this.ctrl.game;
+    const activeGuard = game.getActiveGuard?.();
+    if (activeGuard) {
+      this.renderGuardDialogue(activeGuard);
+      return;
+    }
+
     const npcDef = getNpcById(game.activeNpcId);
     if (!npcDef) {
       this.close();
@@ -2390,6 +2397,220 @@ export class ModalManager {
       this.npcSpeechOverride = null;
       this.close();
     });
+  }
+
+  // === 6c. BUILDING ENTRANCE GUARD CONVERSATION & CLEARANCE ===
+  renderGuardDialogue(guard) {
+    const game = this.ctrl.game;
+    const prof = getGuardProfile(guard.guardBiome);
+    const { clockStr, phase } = game.getCityTime();
+    const sec = game.currentSector;
+    const building = sec.building || getBuildingProfile(game.worldMap[game.currentWy]?.[game.currentWx], BIOMES[sec.biomeId]);
+    const sprC = getPixelSprite(guard.sprite || prof.sprite || 'npc_guard_gang');
+    const url = sprC ? sprC.toDataURL() : '';
+    const avatarHTML = url
+      ? `<img class="pixel-sprite" src="${url}" width="76" height="76" alt="" />`
+      : `<span style="font-size:36px;color:${guard.color}">🛡</span>`;
+
+    const defaultSpeech = guard.cleared
+      ? prof.greetings.cleared
+      : (guard.warningLevel || 0) >= 1
+      ? prof.greetings.annoyed
+      : prof.greetings.calm;
+    const activeSpeech = this.npcSpeechOverride || defaultSpeech;
+
+    const str = game.getPlayerStat('STR');
+    const ego = game.getPlayerStat('EGO');
+    const intel = game.getPlayerStat('INT');
+    const cybCount = game.getInstalledCyberDefs().length;
+    const cost = guard.bribeCost || prof.bribeBase || 40;
+    const intimReq = guard.intimidateReq || 16;
+    const bluffReq = guard.bluffReq || 16;
+
+    const layersSummaryHTML = (building.layers || [])
+      .map((l) => `
+        <div class="sched-row ${l.depth === 1 ? 'active' : ''}">
+          <span class="mono" style="color:${l.safe ? 'var(--green)' : l.hasBoss ? 'var(--amber)' : 'var(--rose)'}">${l.code}</span>
+          <span class="soft">${l.shortTitle}</span>
+          <span class="mono" style="color:${l.safe ? 'var(--green)' : 'var(--muted)'}">${l.safe ? 'SAFE' : l.hasBoss ? 'BOSS' : `T${l.tier}`}</span>
+        </div>
+      `)
+      .join('');
+
+    let choicesHTML = '';
+    choicesHTML += `<button class="btn primary" id="grd-intel">🏢 Ask About ${building.buildingName} &amp; Its Floors</button>`;
+    if (!guard.cleared) {
+      choicesHTML += `
+        <button class="btn amber" id="grd-bribe" ${game.player.eddies >= cost ? '' : 'disabled'}>
+          €$ Bribe Guard (${cost}€$) — Clear Entrance &amp; Disable FL-02 Laser Grids
+        </button>
+        <button class="btn" id="grd-intimidate">
+          ⚡ Flex Chrome / Intimidate (STR ${str} / EGO ${ego} vs ${intimReq}, or 3+ Chrome [${cybCount}])
+        </button>
+        <button class="btn" id="grd-bluff">
+          💻 Spoof Maintenance Pass (INT ${intel} vs ${bluffReq}${game.hasCyber('cyberdeck') ? ' • CYBERDECK READY' : ''})
+        </button>
+      `;
+    }
+    choicesHTML += `<button class="btn" id="grd-leave">${guard.cleared ? 'Head Into Building Lobby [ESC]' : 'Tell Him to Shove It &amp; Walk Away [ESC]'}</button>`;
+
+    this.shell(
+      `ENTRANCE SECURITY // ${guard.name.toUpperCase()} — ${clockStr} (${phase.label})`,
+      `
+      <div class="dialogue-layout">
+        <div class="dialogue-portrait-col">
+          <div class="dialogue-avatar-box" style="border-color:${guard.color}">
+            ${avatarHTML}
+          </div>
+          <div style="text-align:center">
+            <div style="font-size:16px;font-weight:800;color:${guard.color}">${guard.name}</div>
+            <div class="small muted">${guard.title}</div>
+            <div class="ripper-status-pill ${guard.cleared ? 'online' : 'offline'}" style="margin-top:6px;display:inline-block">
+              ${guard.cleared ? '● ENTRANCE CLEARED' : '▲ RESTRICTED PERIMETER'}
+            </div>
+          </div>
+          <div class="card" style="padding:9px 10px;width:100%">
+            <div class="section-label" style="margin-bottom:6px;font-size:10.5px">BUILDING DIRECTORY</div>
+            <div class="sched-list">${layersSummaryHTML}</div>
+          </div>
+        </div>
+
+        <div class="dialogue-main-col">
+          <div class="card" style="border-color:${guard.color}">
+            <div class="space-between" style="margin-bottom:8px">
+              <span class="mono small" style="color:${guard.color};font-weight:800">${guard.factionLabel.toUpperCase()}</span>
+              <span class="mono small muted">${building.buildingName}</span>
+            </div>
+            <div class="doc-dialogue" style="font-size:13.5px;padding:12px 14px;min-height:76px">
+              ${activeSpeech}
+            </div>
+            <div class="small muted" style="margin-top:8px">
+              <strong>Tip:</strong> Walk past the entrance doors into the Ground Lobby to step inside the <strong>Elevator Cab</strong> and ride between building layers.
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="section-label" style="margin-bottom:8px">INTERACTION OPTIONS</div>
+            <div class="dialogue-choices">${choicesHTML}</div>
+          </div>
+        </div>
+      </div>
+      `
+    );
+
+    document.getElementById('grd-intel')?.addEventListener('click', () => {
+      this.rumorIdx = ((this.rumorIdx || 0) + 1) % prof.intel.length;
+      this.npcSpeechOverride = prof.intel[this.rumorIdx];
+      this.ctrl.audio?.play('scan');
+      this.renderGuardDialogue(guard);
+    });
+    document.getElementById('grd-bribe')?.addEventListener('click', () => {
+      const res = game.bribeGuard(guard.uid);
+      this.npcSpeechOverride = res.message;
+      this.renderGuardDialogue(guard);
+      this.ctrl.refreshUI();
+    });
+    document.getElementById('grd-intimidate')?.addEventListener('click', () => {
+      const res = game.intimidateGuard(guard.uid);
+      this.npcSpeechOverride = res.message;
+      this.renderGuardDialogue(guard);
+      this.ctrl.refreshUI();
+    });
+    document.getElementById('grd-bluff')?.addEventListener('click', () => {
+      const res = game.bluffGuard(guard.uid);
+      this.npcSpeechOverride = res.message;
+      this.renderGuardDialogue(guard);
+      this.ctrl.refreshUI();
+    });
+    document.getElementById('grd-leave')?.addEventListener('click', () => {
+      this.npcSpeechOverride = null;
+      game.activeGuardUid = null;
+      this.close();
+    });
+  }
+
+  // === 6d. BUILDING ELEVATOR FLOOR SELECTOR PANEL ===
+  renderElevator() {
+    const game = this.ctrl.game;
+    const sec = game.currentSector;
+    const district = game.worldMap[game.currentWy]?.[game.currentWx];
+    const biome = BIOMES[sec.biomeId] || BIOMES.slums;
+    const building = sec.building || getBuildingProfile(district, biome);
+    const activeCab = sec.elevators?.find((e) => e.id === game.activeElevatorId) || game.getElevatorAt(game.player.x, game.player.y, sec);
+    const floors = game.getAvailableElevatorFloors(activeCab);
+
+    // Order visually like a real building: Towers have top floor at top; Sub-surface facilities have Street FL-01 at top!
+    const ordered = building.goesDown ? floors.slice() : floors.slice().reverse();
+
+    const rowsHTML = ordered
+      .map((f) => {
+        const statusBadge = f.isCurrent
+          ? `<span class="mono small" style="color:var(--cyan);font-weight:800">● CURRENT FLOOR</span>`
+          : !f.unlocked
+          ? `<span class="mono small muted">🔒 LOCKED</span>`
+          : f.safe
+          ? `<span class="mono small" style="color:var(--green);font-weight:800">SAFE ZONE</span>`
+          : f.cleared
+          ? `<span class="mono small" style="color:var(--green)">✓ CLEARED</span>`
+          : f.hasBoss
+          ? `<span class="mono small" style="color:var(--amber);font-weight:800">☠ BOSS FLOOR • T${f.tier}</span>`
+          : `<span class="mono small" style="color:var(--rose)">HOSTILE • TIER ${f.tier}</span>`;
+
+        const disabled = f.isCurrent || !f.unlocked;
+        return `
+          <button class="elev-floor-btn ${f.isCurrent ? 'current' : ''} ${!f.unlocked ? 'locked' : ''}"
+                  data-elev-depth="${f.depth}"
+                  ${disabled ? 'disabled' : ''}>
+            <div class="elev-floor-left">
+              <kbd>${f.depth}</kbd>
+              <span class="elev-floor-code">${f.code}</span>
+              <div>
+                <div class="elev-floor-title">${f.shortTitle}</div>
+                <div class="small muted">${!f.unlocked ? f.reason : f.isCurrent ? 'Elevator cab is currently parked on this layer.' : `Ride elevator to ${f.name}`}</div>
+              </div>
+            </div>
+            <div class="elev-floor-right">${statusBadge}</div>
+          </button>
+        `;
+      })
+      .join('');
+
+    this.shell(
+      `ELEVATOR CONTROL // ${building.buildingName.toUpperCase()}`,
+      `
+      <div class="card" style="border-color:${building.color};margin-bottom:12px">
+        <div class="space-between">
+          <div>
+            <div class="mono small" style="color:${building.color};font-weight:800">${building.buildingType}</div>
+            <div class="small soft" style="margin-top:3px">Select a destination layer below (or press keys <kbd>1</kbd>–<kbd>${building.maxDepth}</kbd>). The steel doors will seal while the elevator travels through the shaft.</div>
+          </div>
+          <div class="mono" style="text-align:right">
+            <div class="small muted">CURRENT</div>
+            <div style="font-size:18px;font-weight:900;color:var(--cyan)">${floors.find((x) => x.isCurrent)?.code || `FL-0${game.currentDepth}`}</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="elev-stack">${rowsHTML}</div>
+
+      <div class="space-between" style="margin-top:12px">
+        <span class="small muted">${activeCab?.role === 'ascent' ? 'Express Lift: Next layer unlocked from this shaft!' : 'Tip: Reach higher layers via each floor\'s East Express Lift to unlock express travel from the Lobby.'}</span>
+        <button class="btn" id="elev-cancel">Step Back [ESC]</button>
+      </div>
+      `
+    );
+
+    this.box.querySelectorAll('[data-elev-depth]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const depth = parseInt(btn.dataset.elevDepth, 10);
+        if (!Number.isFinite(depth)) return;
+        this.close();
+        game.startElevatorRide(depth);
+        this.ctrl.refreshUI();
+      });
+    });
+
+    document.getElementById('elev-cancel')?.addEventListener('click', () => this.close());
   }
 
   // === 7. FIXER CONTRACTS (Primary Eddie Income!) ===

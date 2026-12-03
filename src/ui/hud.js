@@ -381,7 +381,15 @@ export function renderInspector(game, tilePos) {
   const info = getTileInfo(tile);
 
   let html = '';
-  if (actor && actor.isNpc) {
+  if (actor && actor.isGuard) {
+    html += `
+      <div class="insp-title" style="color:${actor.color}">${actor.name} <span style="font-size:11px;color:${actor.cleared ? 'var(--green)' : 'var(--rose)'}">[${actor.cleared ? 'CLEARED' : 'GUARDING'}]</span></div>
+      <div class="small soft"><strong>${actor.title}</strong> • ${actor.factionLabel || 'Building Security'}</div>
+      <div class="small" style="color:var(--cyan);margin-top:3px">Post: ${actor.buildingName || 'Building Entrance'}</div>
+      <div class="small muted" style="margin-top:2px">${actor.cleared ? 'Clearance granted — will not hassle you at the door.' : 'Get too close and they\'ll tell you to bugger off!'}</div>
+      <div class="small" style="margin-top:5px;color:var(--green)"><strong>Click, Bump, or press [E] nearby to Talk / Bribe / Intimidate!</strong></div>
+    `;
+  } else if (actor && actor.isNpc) {
     html += `
       <div class="insp-title" style="color:${actor.color}">${actor.name} <span style="font-size:11px;color:${actor.openForBusiness ? 'var(--green)' : 'var(--amber)'}">[${actor.openForBusiness ? 'OPEN' : 'OFF-DUTY'}]</span></div>
       <div class="small soft"><strong>${actor.title}</strong></div>
