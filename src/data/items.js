@@ -59,6 +59,12 @@ export const ARMOR_TEMPLATES = [
   { id: 'sprint_greaves', name: 'Hydraulic Stride Greaves', slot: 'boots', av: 2, dv: 1, moveSpeed: 15, value: 195, tier: 3, glyph: 'b', gridW: 2, gridH: 2 },
   { id: 'stealth_shroud', name: 'Refractive Holo-Cloak', slot: 'cloak', av: 1, dv: 3, value: 165, tier: 3, glyph: '(', gridW: 2, gridH: 2 },
   { id: 'shield_belt', name: 'Aegis Capacitor Belt', slot: 'cloak', av: 1, dv: 0, shieldBonus: 14, value: 195, tier: 3, glyph: '(', gridW: 2, gridH: 1 },
+  // Heat-Sinked Street Clothes: weak armor (0-1 AV), dedicated thermal dissipation for heavy chrome builds!
+  { id: 'cryo_mesh_hoodie', name: 'Cryo-Weave Mesh Hoodie', slot: 'body', av: 0, dv: 1, heatCoolBonus: 4, maxHeatBonus: 15, value: 90, tier: 1, glyph: '[', gridW: 2, gridH: 2, desc: 'Paper-thin street hoodie woven with micro-radiator copper mesh (0 AV, +4 Heat/s cooling, +15 Max Heat).' },
+  { id: 'radiator_trench', name: 'Fin-Radiator Trenchcoat', slot: 'body', av: 1, dv: 0, heatCoolBonus: 6, maxHeatBonus: 25, value: 180, tier: 2, glyph: '[', gridW: 2, gridH: 3, desc: 'Vented heat-sink longcoat with dorsal exhaust fins (1 AV, +6 Heat/s cooling, +25 Max Heat).' },
+  { id: 'coolant_cowl', name: 'Heatsink Thermal Cowl', slot: 'headgear', av: 0, dv: 0, heatCoolBonus: 3, maxHeatBonus: 15, value: 95, tier: 1, glyph: '^', gridW: 2, gridH: 1, desc: 'Open-weave cryo-gel balaclava that bleeds cranial heat (0 AV, +3 Heat/s cooling, +15 Max Heat).' },
+  { id: 'vented_cloak', name: 'Thermal-Vent Duster Cloak', slot: 'cloak', av: 0, dv: 1, heatCoolBonus: 4, maxHeatBonus: 10, value: 150, tier: 2, glyph: '(', gridW: 2, gridH: 2, desc: 'Lightweight phase-change radiator cape (0 AV, +4 Heat/s cooling, +10 Max Heat).' },
+  { id: 'exhaust_boots', name: 'Radiator Exhaust Boots', slot: 'boots', av: 0, dv: 1, heatCoolBonus: 3, moveSpeed: 5, value: 95, tier: 1, glyph: 'b', gridW: 2, gridH: 1, desc: 'Vented alloy street kicks that bleed leg-servo heat (0 AV, +3 Heat/s cooling, +5 Move Speed).' },
 ];
 
 export const VALUABLE_TEMPLATES = [
@@ -81,7 +87,7 @@ export const WEAPON_MODS = [
   { id: 'mod_serrated', name: 'Serrated Nanoteeth', target: 'melee', rarity: 'uncommon', color: '#fb7185', value: 135, tier: 1, bleedChance: 0.4, dmgFlat: 2, desc: 'Melee Mod: +2 flat dmg & 40% Bleed chance.' },
   { id: 'mod_ablative', name: 'Ablative Ceramic Plate', target: 'armor', rarity: 'rare', color: '#94a3b8', value: 190, tier: 2, avBonus: 2, desc: 'Armor Mod: +2 AV plating.' },
   { id: 'mod_reflex', name: 'Reflex Micro-Weave', target: 'armor', rarity: 'rare', color: '#c084fc', value: 185, tier: 2, dvBonus: 2, desc: 'Armor Mod: +2 DV evasion weave.' },
-  { id: 'mod_cooling', name: 'Cryo-Heatsink Mesh', target: 'armor', rarity: 'epic', color: '#34d399', value: 225, tier: 3, heatCoolBonus: 5, hpBonus: 12, desc: 'Armor Mod: +12 Max HP & cools 5 extra Heat/turn.' },
+  { id: 'mod_cooling', name: 'Cryo-Heatsink Mesh', target: 'armor', rarity: 'epic', color: '#34d399', value: 225, tier: 3, heatCoolBonus: 2, hpBonus: 12, desc: 'Armor Mod: +12 Max HP & cools +2 extra Heat/s.' },
 ];
 
 export const CONSUMABLE_TEMPLATES = {
@@ -109,7 +115,7 @@ export const CONSUMABLE_TEMPLATES = {
     glyph: '!',
     gridW: 1,
     gridH: 1,
-    desc: 'Instantly vents 60 Heat and restores +8 RAM.',
+    desc: 'Safely vents 75 Heat, clears Overheat & Torpor, and restores +8 RAM (no cranial pop risk).',
   },
   stim: {
     id: 'stim',
@@ -232,16 +238,16 @@ export const CONSUMABLE_TEMPLATES = {
   },
   license_wedge: {
     id: 'license_wedge',
-    name: 'Cyber-License Credit Wedge',
+    name: 'Thermal Sink Microchip',
     kind: 'consumable',
     subtype: 'license',
     value: 180,
-    color: '#fbbf24',
+    color: '#38bdf8',
     glyph: '◆',
     rarity: 'epic',
     gridW: 1,
     gridH: 1,
-    desc: 'Permanently increases your Cybernetic License Capacity by +1!',
+    desc: 'Permanently increases Max Heat by +10 and passive Heat cooling by +1/s!',
   },
 };
 
@@ -339,11 +345,11 @@ export function createWeaponModItem(modId) {
 }
 
 export function rollRarity(rng, tier = 1, luckBonus = 0) {
-  const r = rng.next() + tier * 0.08 + luckBonus;
-  if (r > 1.08) return 'legendary';
-  if (r > 0.90) return 'epic';
-  if (r > 0.68) return 'rare';
-  if (r > 0.38) return 'uncommon';
+  const r = rng.next() + Math.max(0, tier - 1) * 0.04 + luckBonus;
+  if (r > 1.09) return 'legendary';
+  if (r > 0.98) return 'epic';
+  if (r > 0.86) return 'rare';
+  if (r > 0.64) return 'uncommon';
   return 'common';
 }
 
@@ -419,43 +425,50 @@ export function addFlatToDice(expr, flat) {
 
 export function generateLootDrop(rng, tier = 1, isBoss = false) {
   if (isBoss) {
-    // Bosses guarantee high-tier cybernetics, mythic gear, license wedge, weapon mod & contraband!
+    // Bosses drop prized loot (2-3 rare items instead of flooding inventory)
     const drops = [];
-    const cybPool = CYBERNETIC_LIST.filter((c) => c.tier <= tier + 1);
-    const chosenCyb = rng.pick(cybPool.length ? cybPool : CYBERNETIC_LIST);
-    drops.push(createCyberneticItem(chosenCyb.id));
-    drops.push(generateEquipment(rng, Math.min(5, tier + 1), null, rng.chance(0.45) ? 'legendary' : 'epic'));
-    drops.push(createConsumable('license_wedge'));
-    const modPool = WEAPON_MODS.filter((m) => (m.tier || 1) <= tier + 1);
-    drops.push(createWeaponModItem(rng.pick(modPool.length ? modPool : WEAPON_MODS).id));
-    const valPool = VALUABLE_TEMPLATES.filter((v) => v.tier >= Math.min(3, tier));
-    drops.push(createValuable(rng.pick(valPool.length ? valPool : VALUABLE_TEMPLATES).id));
+    const bossRar = rng.chance(0.18) ? 'legendary' : rng.chance(0.55) ? 'epic' : 'rare';
+    drops.push(generateEquipment(rng, Math.min(5, tier + 1), null, bossRar));
+    if (rng.chance(0.55)) {
+      const cybPool = CYBERNETIC_LIST.filter((c) => c.tier <= tier + 1);
+      const chosenCyb = rng.pick(cybPool.length ? cybPool : CYBERNETIC_LIST);
+      drops.push(createCyberneticItem(chosenCyb.id));
+    } else {
+      const modPool = WEAPON_MODS.filter((m) => (m.tier || 1) <= tier + 1);
+      drops.push(createWeaponModItem(rng.pick(modPool.length ? modPool : WEAPON_MODS).id));
+    }
+    if (rng.chance(0.5)) {
+      drops.push(createConsumable('license_wedge'));
+    } else {
+      const valPool = VALUABLE_TEMPLATES.filter((v) => v.tier >= Math.min(3, tier));
+      drops.push(createValuable(rng.pick(valPool.length ? valPool : VALUABLE_TEMPLATES).id));
+    }
     return drops;
   }
 
   const roll = rng.next();
-  if (roll < 0.09) {
-    // Cybernetic implant drop!
+  if (roll < 0.025) {
+    // Rare cybernetic implant drop!
     const cybPool = CYBERNETIC_LIST.filter((c) => c.tier <= tier + 1);
     const chosen = rng.pick(cybPool.length ? cybPool : CYBERNETIC_LIST);
     return [createCyberneticItem(chosen.id)];
   }
-  if (roll < 0.13) {
+  if (roll < 0.04) {
     return [createConsumable('license_wedge')];
   }
-  if (roll < 0.24) {
-    // Attachable Weapon / Armor Mod item!
+  if (roll < 0.08) {
+    // Rare attachable Weapon / Armor Mod item!
     const modPool = WEAPON_MODS.filter((m) => (m.tier || 1) <= tier + 1);
     const chosen = rng.pick(modPool.length ? modPool : WEAPON_MODS);
     return [createWeaponModItem(chosen.id)];
   }
-  if (roll < 0.44) {
+  if (roll < 0.2) {
     // Black-market contraband valuable (sell/fence for Eddies!)
     const valPool = VALUABLE_TEMPLATES.filter((v) => v.tier <= tier + 1);
     const chosen = rng.pick(valPool.length ? valPool : VALUABLE_TEMPLATES);
     return [createValuable(chosen.id)];
   }
-  if (roll < 0.74) {
+  if (roll < 0.42) {
     return [generateEquipment(rng, tier)];
   }
   const cId = rng.pick([

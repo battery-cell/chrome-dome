@@ -29,6 +29,7 @@ export class CanvasRenderer {
     this.muzzleFlashes = [];
     this.shockwaves = [];
     this.particles = [];
+    this.goreParticles = [];
     this.floatTexts = [];
 
     this.hoverTile = null;
@@ -89,6 +90,46 @@ export class CanvasRenderer {
         life,
         maxLife: life,
       });
+    }
+  }
+
+  spawnGoreBurst(ev) {
+    const isRobo = !!ev.isRobotic;
+    const isHead = !!ev.headExplode;
+    const intensity = ev.intensity || 'light';
+    const count = isHead ? 54 : intensity === 'extreme' ? 32 : intensity === 'death' ? 22 : intensity === 'heavy' ? 14 : 7;
+    const bloodCols = ['#5c0714', '#88081a', '#b91c1c', '#dc143c', '#ef4444'];
+    const oilCols = ['#0b1120', '#1e293b', '#38bdf8', '#f59e0b'];
+    const palette = isRobo ? oilCols : bloodCols;
+    const hasDir = ev.dirAngle !== null && ev.dirAngle !== undefined && !isHead;
+
+    for (let i = 0; i < count; i++) {
+      const ang = hasDir
+        ? ev.dirAngle + (Math.random() - 0.5) * (intensity === 'heavy' ? 1.4 : 1.15)
+        : Math.random() * Math.PI * 2;
+      const baseSpd = isHead ? 4.8 : intensity === 'extreme' ? 3.9 : intensity === 'death' ? 3.2 : 2.5;
+      const spd = baseSpd * (0.35 + Math.random() * 1.05);
+      const isBone = !isRobo && (isHead ? i < 10 : intensity === 'extreme' ? i < 4 : i === 0 && intensity === 'death');
+      const isChrome = isHead && i >= 10 && i < 16;
+      const life = (isHead ? 0.52 : 0.32) + Math.random() * 0.36;
+
+      this.goreParticles.push({
+        x: ev.x + 0.5 + (Math.random() - 0.5) * 0.22,
+        y: ev.y + 0.5 + (Math.random() - 0.5) * 0.22,
+        z: isHead ? 0.45 + Math.random() * 0.2 : 0.18 + Math.random() * 0.18,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd,
+        vz: (isHead ? 4.2 : 2.4) * (0.5 + Math.random() * 0.9),
+        size: isBone ? 3.4 + Math.random() * 2.2 : isChrome ? 3.0 + Math.random() * 1.8 : 2.4 + Math.random() * (isHead ? 4.2 : 2.8),
+        color: isBone ? '#f1f5f9' : isChrome ? '#fb923c' : palette[i % palette.length],
+        life,
+        maxLife: life,
+        bounced: false,
+      });
+    }
+    // Keep gore particles bounded
+    if (this.goreParticles.length > 220) {
+      this.goreParticles.splice(0, this.goreParticles.length - 220);
     }
   }
 
@@ -252,6 +293,11 @@ export class CanvasRenderer {
         case 'deathBurst': {
           this.spawnParticles(ev.x, ev.y, 22, ev.color || '#f43f5e', null, Math.PI * 2, 3.6);
           this.shockwaves.push({ x: ev.x, y: ev.y, radius: 0.8, color: ev.color || '#f43f5e', life: 0.24, maxLife: 0.24, fill: false });
+          break;
+        }
+
+        case 'goreBurst': {
+          this.spawnGoreBurst(ev);
           break;
         }
 
@@ -438,10 +484,13 @@ export class CanvasRenderer {
       shakeY += Math.cos(timeSec * 58) * 1.05;
     }
 
+    const dpr = (typeof window !== 'undefined' && window.devicePixelRatio) || 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = '#070a11';
     ctx.fillRect(0, 0, this.viewW, this.viewH);
 
     ctx.save();
+    try {
     ctx.translate(Math.round(-this.camX + shakeX), Math.round(-this.camY + shakeY));
 
     const startX = Math.max(0, Math.floor(this.camX / ts) - 1);
@@ -489,6 +538,11 @@ export class CanvasRenderer {
           else if (t === TILES.TRANSIT_PAD && !sec.safe) interactiveTags.push({ x, y, text: 'MAP', color: '#22d3ee' });
         }
       }
+    }
+
+    // 2b. Persistent Floor Gore Splatters (Blood pools, arterial spray streaks, gibs, skull shards & robot oil!)
+    if (sec.gore && sec.gore.length > 0) {
+      this.renderGoreDecals(ctx, sec, ts, startX, endX, startY, endY);
     }
 
     // 3. Hub Signage Pills
@@ -704,7 +758,9 @@ export class CanvasRenderer {
       ctx.restore();
     }
 
-    ctx.restore();
+    } finally {
+      ctx.restore();
+    }
 
     // 12. Diegetic On-Screen Elevator Car Indicator HUD while waiting inside the elevator!
     if (elevState) {
@@ -728,6 +784,50 @@ export class CanvasRenderer {
       ctx.fillRect(0, 0, this.viewW, this.viewH);
     }
 
+    // Heat / Overheat / Torpor Screen Vignettes & Diegetic Thermal Alert
+    const heatState = game.getPlayerHeatState ? game.getPlayerHeatState() : null;
+    if (heatState && !game.gameOver) {
+      if (heatState.inTorpor || heatState.overheated) {
+        const pulse = 0.22 + 0.14 * Math.sin(timeSec * 7.5);
+        const grad = ctx.createRadialGradient(this.viewW / 2, this.viewH / 2, this.viewW * 0.22, this.viewW / 2, this.viewH / 2, this.viewW * 0.72);
+        grad.addColorStop(0, 'rgba(30, 6, 12, 0.08)');
+        grad.addColorStop(0.65, `rgba(185, 28, 28, ${(pulse * 0.65).toFixed(3)})`);
+        grad.addColorStop(1, `rgba(255, 45, 20, ${(pulse * 1.15).toFixed(3)})`);
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, this.viewW, this.viewH);
+
+        // Diegetic top-center thermal danger banner when not inside an elevator overlay
+        if (!elevState) {
+          const msg = heatState.overheated
+            ? '⚠ OVERHEATED • TORPOR ACTIVE — CYBERWARE HAS 25% CRANIAL POP RISK! ⚠'
+            : '⚠ NEURAL TORPOR — SERVOS SLUGGISH • NO DASH / RAM REGEN ⚠';
+          ctx.save();
+          ctx.font = '800 11.5px "JetBrains Mono", monospace';
+          const tw = ctx.measureText(msg).width + 26;
+          const bx = Math.round((this.viewW - tw) / 2);
+          const by = 12;
+          const blink = 0.72 + 0.28 * Math.sin(timeSec * 9);
+          ctx.fillStyle = 'rgba(18, 4, 8, 0.9)';
+          ctx.fillRect(bx, by, tw, 24);
+          ctx.strokeStyle = `rgba(255, 35, 68, ${blink.toFixed(2)})`;
+          ctx.lineWidth = 1.6;
+          ctx.strokeRect(bx, by, tw, 24);
+          ctx.fillStyle = '#ff6b81';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(msg, this.viewW / 2, by + 12.5);
+          ctx.restore();
+        }
+      } else if (heatState.tier === 'critical') {
+        const pulse = 0.1 + 0.07 * Math.sin(timeSec * 5.2);
+        const grad = ctx.createRadialGradient(this.viewW / 2, this.viewH / 2, this.viewW * 0.34, this.viewW / 2, this.viewH / 2, this.viewW * 0.74);
+        grad.addColorStop(0, 'rgba(251, 146, 60, 0)');
+        grad.addColorStop(1, `rgba(251, 90, 30, ${pulse.toFixed(3)})`);
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, this.viewW, this.viewH);
+      }
+    }
+
     // Low-HP danger pulse vignette (< 28% HP) so you never accidentally flatline!
     if (!game.gameOver && game.player.maxHp > 0 && game.player.hp / game.player.maxHp <= 0.28) {
       const pulse = 0.16 + 0.12 * Math.sin(timeSec * 6.5);
@@ -737,6 +837,80 @@ export class CanvasRenderer {
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, this.viewW, this.viewH);
     }
+  }
+
+  renderGoreDecals(ctx, sec, ts, minX, maxX, minY, maxY) {
+    ctx.save();
+    for (const d of sec.gore) {
+      const tx = Math.floor(d.x);
+      const ty = Math.floor(d.y);
+      if (tx < minX - 1 || tx > maxX + 1 || ty < minY - 1 || ty > maxY + 1) continue;
+      if (tx < 0 || tx >= sec.width || ty < 0 || ty >= sec.height) continue;
+      const idx = ty * sec.width + tx;
+      if (!sec.explored[idx]) continue;
+      const vis = sec.visible[idx] === 1;
+      const px = d.x * ts;
+      const py = d.y * ts;
+      const r = Math.max(1.8, (d.r || 0.12) * ts);
+      ctx.globalAlpha = (d.alpha || 0.85) * (vis ? 1 : 0.45);
+
+      if (d.kind === 'pool') {
+        // Layered glossy crimson blood pool
+        ctx.fillStyle = d.color || '#6e0817';
+        ctx.beginPath();
+        ctx.ellipse(px, py, r * 1.15, r * 0.85, 0.25, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = '#991122';
+        ctx.beginPath();
+        ctx.ellipse(px - r * 0.12, py - r * 0.1, r * 0.62, r * 0.44, -0.2, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (d.kind === 'streak') {
+        const len = (d.len || 0.5) * ts;
+        const ang = d.angle || 0;
+        const ex = px + Math.cos(ang) * len;
+        const ey = py + Math.sin(ang) * len;
+        ctx.strokeStyle = d.color || '#9f1229';
+        ctx.lineWidth = Math.max(2, r * 0.9);
+        ctx.lineCap = 'round';
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(ex, ey);
+        ctx.stroke();
+        // Fine splash droplet at streak tip
+        ctx.fillStyle = d.color || '#b91c1c';
+        ctx.beginPath();
+        ctx.arc(ex + Math.cos(ang) * 2.5, ey + Math.sin(ang) * 2.5, Math.max(1.4, r * 0.45), 0, Math.PI * 2);
+        ctx.fill();
+      } else if (d.kind === 'gib' || d.kind === 'skull_frag') {
+        // Crimson meat chunk / bone shard / skull fragment on floor!
+        ctx.fillStyle = '#4c0512';
+        ctx.beginPath();
+        ctx.arc(px + 1, py + 1, r * 1.05, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = d.color || '#7f1d1d';
+        ctx.fillRect(px - r * 0.7, py - r * 0.55, r * 1.4, r * 1.1);
+        if (d.bone || d.kind === 'skull_frag') {
+          ctx.fillStyle = '#f1f5f9';
+          ctx.fillRect(px - r * 0.35, py - r * 0.3, r * 0.8, r * 0.45);
+        }
+        if (d.chrome) {
+          ctx.fillStyle = '#38bdf8';
+          ctx.fillRect(px, py, Math.max(2, r * 0.5), Math.max(2, r * 0.5));
+        }
+      } else if (d.kind === 'scrap') {
+        ctx.fillStyle = d.color || '#475569';
+        ctx.fillRect(px - r * 0.7, py - r * 0.5, r * 1.4, r);
+        ctx.fillStyle = '#38bdf8';
+        ctx.fillRect(px - 1, py - 1, 2, 2);
+      } else {
+        // Blood droplet or robot hydraulic oil splotch
+        ctx.fillStyle = d.color || '#991122';
+        ctx.beginPath();
+        ctx.arc(px, py, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
   }
 
   renderElevatorOverlay(ctx, ev, timeSec) {
@@ -1053,6 +1227,39 @@ export class CanvasRenderer {
       ctx.fillStyle = pt.color;
       const sz = Math.max(1.5, pt.size * alpha);
       ctx.fillRect(pt.x * ts - sz / 2, pt.y * ts - sz / 2, sz, sz);
+      ctx.restore();
+    }
+
+    // F2. Arcing Physics Gore Particles (blood spray, bone shards, chrome shrapnel with gravity & bounce!)
+    for (let i = this.goreParticles.length - 1; i >= 0; i--) {
+      const gp = this.goreParticles[i];
+      gp.life -= dt;
+      if (gp.life <= 0) { this.goreParticles.splice(i, 1); continue; }
+      gp.x += gp.vx * dt;
+      gp.y += gp.vy * dt;
+      gp.vz -= 12.5 * dt;
+      gp.z += gp.vz * dt;
+      if (gp.z <= 0) {
+        gp.z = 0;
+        if (!gp.bounced) {
+          gp.bounced = true;
+          gp.vz = Math.abs(gp.vz) * 0.28;
+          gp.vx *= 0.35;
+          gp.vy *= 0.35;
+        } else {
+          gp.vz = 0;
+          gp.vx *= Math.pow(0.02, dt);
+          gp.vy *= Math.pow(0.02, dt);
+        }
+      }
+      const alpha = Math.min(1, (gp.life / gp.maxLife) * 1.4);
+      const sx = gp.x * ts;
+      const sy = (gp.y - gp.z * 0.65) * ts;
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = gp.color;
+      const sz = Math.max(1.8, gp.size);
+      ctx.fillRect(sx - sz / 2, sy - sz / 2, sz, sz);
       ctx.restore();
     }
 

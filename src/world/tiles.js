@@ -35,6 +35,7 @@ export const TILES = {
   ELEVATOR_DOOR: 31, // Animated sliding double elevator doors
   ELEVATOR_PANEL: 32,// Wall-mounted floor selector console inside/by cab
   SECURITY_DESK: 33, // Building lobby security / reception counter
+  DOOR_LOCKED: 34,   // Sealed Ripperdoc clinic blast door during street fighting
 };
 
 export const TILE_INFO = {
@@ -72,6 +73,7 @@ export const TILE_INFO = {
   [TILES.ELEVATOR_DOOR]: { name: 'Sliding Elevator Doors', walkable: true, opaque: false, cost: 1.0, isElevatorDoor: true },
   [TILES.ELEVATOR_PANEL]: { name: 'Elevator Floor Selector Panel (E)', walkable: false, opaque: false, interact: 'elevator' },
   [TILES.SECURITY_DESK]: { name: 'Building Security Desk', walkable: false, opaque: false },
+  [TILES.DOOR_LOCKED]: { name: 'Sealed Clinic Blast Door (Lockdown)', walkable: false, opaque: true, destructible: false, locked: true },
 };
 
 export function getTileInfo(tileId) {

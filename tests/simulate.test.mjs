@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { Game } from '../src/engine/game.js';
-import { ARCHETYPES } from '../src/data/classes.js';
+import { ARCHETYPES, TRAIT_POINT_BUDGET, getTraitBuildSummary, areTraitsConflicting } from '../src/data/classes.js';
 import { CYBERNETICS, CYBERNETIC_LIST, createCyberneticItem } from '../src/data/cybernetics.js';
 import {
   MELEE_TEMPLATES,
@@ -203,12 +203,14 @@ test('Attachable Weapon Mods, Missions/Selling Economy, Faction-Clash XP Fix, Ar
   assert.ok(rangedW.pv >= prevPV + 3, 'AP Sabot Core boosts PV');
   assert.equal(g.player.inventory.some((i) => i.uid === modItem.uid), false, 'Mod item consumed on attach');
 
-  // Consumables & License Credit Wedge
-  const capBefore = g.getLicenseCap();
+  // Consumables & Thermal Sink Microchip (replaces old License Credit Wedge!)
+  const maxHeatBefore = g.player.maxHeat;
+  const coolBefore = g.getPlayerHeatCoolRate();
   const wedge = createConsumable('license_wedge');
   g.addItemToInventory(g.player, wedge);
   assert.equal(g.useConsumable(wedge.uid), true);
-  assert.equal(g.getLicenseCap(), capBefore + 1);
+  assert.equal(g.player.maxHeat, maxHeatBefore + 10, 'Thermal Sink Microchip adds +10 Max Heat');
+  assert.equal(g.getPlayerHeatCoolRate(), coolBefore + 1, 'Thermal Sink Microchip adds +1 Heat/s cooling');
 
   // Random faction clash does NOT grant player XP or kills!
   g.enterSector(2, 1, 2);
@@ -254,7 +256,8 @@ test('Attachable Weapon Mods, Missions/Selling Economy, Faction-Clash XP Fix, Ar
   const restored = Game.deserialize(saved);
   assert.equal(restored.seed, g.seed);
   assert.equal(restored.player.name, g.player.name);
-  assert.equal(restored.getLicenseCap(), g.getLicenseCap());
+  assert.equal(restored.player.maxHeat, g.player.maxHeat);
+  assert.equal(restored.getPlayerHeatCoolRate(), g.getPlayerHeatCoolRate());
   assert.equal(restored.currentSector.key, g.currentSector.key);
   assert.ok(restored.player.getAV() === g.player.getAV());
 });
@@ -347,15 +350,15 @@ test('Grid-based inventory cell moves, swaps, equipment drag-swaps & targeted ch
   const unequipped = g.player.inventory.find((i) => i.uid === origMainUid);
   assert.equal(unequipped.gridSlot, 22);
 
-  // Targeted Chrome drag-and-drop socket check: dropping Spider-Rig (back) on 'head' fails, on 'back' succeeds!
+  // Targeted Chrome drag-and-drop socket check: dropping Spider-Rig (spine) on 'head' fails, on 'spine' succeeds!
   const spiderItem = createCyberneticItem('spider_rig');
   g.addItemToInventory(g.player, spiderItem, 25);
   assert.equal(g.installCybernetic(spiderItem.uid, 'head'), false, 'Incompatible socket drop rejected');
-  assert.equal(g.installCybernetic(spiderItem.uid, 'back'), true, 'Matching socket drop installs chrome');
-  assert.equal(g.player.cybernetics.back, 'spider_rig');
+  assert.equal(g.installCybernetic(spiderItem.uid, 'spine'), true, 'Matching socket drop installs chrome');
+  assert.equal(g.player.cybernetics.spine[0], 'spider_rig');
 
   // Removing chrome preserves grid slot placement and round-trips through save/load
-  assert.equal(g.removeCybernetic('back', 18), true);
+  assert.equal(g.removeCybernetic('spine', 18), true);
   const removedSpider = g.player.inventory.find((i) => i.cyberId === 'spider_rig');
   assert.equal(removedSpider.gridSlot, 18);
 
@@ -511,11 +514,21 @@ test('Reworked Buildings: Physical Multi-Layer Buildings, Wait-Inside Elevators 
   assert.ok(streetSec.tiles.includes(TILES.ELEVATOR_PANEL), 'Elevator has interactive ELEVATOR_PANEL');
   assert.ok(streetSec.tiles.includes(TILES.SECURITY_DESK), 'Ground lobby has a SECURITY_DESK');
 
-  // 2. Verify 2 Building Entrance Guards flank the doors & bark "bugger off" when you get too close!
+  // 2. Verify 2 Building Entrance Guards stand DIRECTLY IN FRONT of the door & block entry until Threatened or Bribed!
   const guards = streetSec.npcs.filter((n) => n.isGuard);
-  assert.equal(guards.length, 2, 'Two guards flank the building entrance');
+  assert.equal(guards.length, 2, 'Two guards stand directly in front of the building entrance');
   const guard0 = guards[0];
+  const guard1 = guards[1];
   assert.equal(guard0.cleared, false);
+  assert.equal(guard0.x, 26, 'Guard 0 stands directly in front of left door tile (26, 15)');
+  assert.equal(guard0.y, 15);
+  assert.equal(guard1.x, 27, 'Guard 1 stands directly in front of right door tile (27, 15)');
+  assert.equal(guard1.y, 15);
+  assert.equal(g.isBuildingEntranceBlocked(streetSec), true, 'Building entrance is blocked while guards are uncleared');
+  assert.equal(g.isWalkable(26, 14, streetSec), false, 'Cannot walk through left door tile while guards block entrance');
+  assert.equal(g.isWalkable(27, 14, streetSec), false, 'Cannot walk through right door tile while guards block entrance');
+  assert.equal(g.isCircleWalkable(26.5, 14.5, 0.27, streetSec, true), false, 'Real-time movement cannot enter tower door while blocked');
+  assert.equal(g.isCircleWalkable(26.5, 15.5, 0.27, streetSec, true), false, 'Real-time movement cannot walk through uncleared guard');
 
   // Move player close to guard0 and trigger real-time proximity check
   g.player.x = guard0.x;
@@ -548,14 +561,22 @@ test('Reworked Buildings: Physical Multi-Layer Buildings, Wait-Inside Elevators 
   assert.equal(bribeRes.ok, true, 'Bribing guard succeeds');
   assert.equal(guard0.cleared, true, 'Guard stops hassling player after bribe');
   assert.equal(guards[1].cleared, true, 'Partner guard also clears entrance');
+  assert.notEqual(guard0.x, 26, 'Guard 0 physically steps aside from the door after bribe');
+  assert.notEqual(guard1.x, 27, 'Guard 1 physically steps aside from the door after bribe');
+  assert.equal(g.isBuildingEntranceBlocked(streetSec), false, 'Building entrance unlocks once guards are bribed');
+  assert.equal(g.isWalkable(26, 14, streetSec), true, 'Doorway is walkable after bribing guards');
+  assert.equal(g.isCircleWalkable(26.5, 14.5, 0.27, streetSec, true), true, 'Real-time movement can enter tower lobby after bribe');
 
-  // Test Intimidate & Bluff on another building's guards (OmniCorp Foundry 4,2)
+  // Test Threaten / Intimidate on another building's guards (OmniCorp Foundry 4,2)
   assert.equal(g.travelWorld(4, 2), true);
   const corpGuard = g.currentSector.npcs.find((n) => n.isGuard);
   assert.ok(corpGuard, 'Foundry HQ has armored entrance guards');
+  assert.equal(g.isBuildingEntranceBlocked(g.currentSector), true, 'Foundry entrance is blocked before threatening');
   g.player.stats.STR = 24;
-  assert.equal(g.intimidateGuard(corpGuard.uid).ok, true, 'High STR/chrome intimidates entrance guard');
+  assert.equal(g.intimidateGuard(corpGuard.uid).ok, true, 'High STR/chrome threatens & intimidates entrance guard');
   assert.equal(corpGuard.cleared, true);
+  assert.equal(g.isBuildingEntranceBlocked(g.currentSector), false, 'Foundry entrance opens after threatening guards');
+  assert.equal(g.isWalkable(26, 14, g.currentSector), true, 'Foundry doorway is walkable after threatening guards');
 
   // Return to Chrome Bazaar Ruins (2,1) and test Full Wait-Inside-The-Elevator Ride!
   assert.equal(g.travelWorld(2, 1), true);
@@ -623,6 +644,426 @@ test('Reworked Buildings: Physical Multi-Layer Buildings, Wait-Inside Elevators 
   const restored = Game.deserialize(g.serialize());
   assert.equal(restored.getMaxUnlockedFloor(2, 1), 3);
   assert.equal(restored.buildingBribed['2,1'], true);
+});
+
+test('Heat Rework, Torpor Penalties, 25% Overheated Cyberware Head-Explosion & Persistent Gore Splatter', () => {
+  const g = new Game({ archetypeId: 'blade_dancer', seed: 1337, mode: 'roleplay' });
+  g.enterSector(2, 1, 2); // Combat tower floor
+  const baseQn = g.getPlayerQuickness();
+  const baseDv = g.getPlayerDV();
+  const baseMs = g.getPlayerMoveSpeed();
+
+  // 1. Thermal tiers escalate cleanly: NOMINAL -> WARM -> CRITICAL -> OVERHEAT + TORPOR
+  assert.equal(g.getPlayerHeatState().tier, 'nominal');
+  g.addPlayerHeat(Math.round(g.player.maxHeat * 0.45));
+  assert.equal(g.getPlayerHeatState().tier, 'warm');
+  assert.ok(g.getPlayerQuickness() < baseQn, 'WARM heat reduces Quickness');
+  assert.equal(g.getPlayerHeatState().pvBonus, 1, 'WARM heat grants +1 PV overclock edge');
+
+  g.addPlayerHeat(Math.round(g.player.maxHeat * 0.3));
+  assert.equal(g.getPlayerHeatState().tier, 'critical');
+  assert.ok(g.getPlayerDV() <= baseDv - 3, 'CRITICAL heat cuts DV by at least 3');
+  assert.ok(g.getPlayerMoveSpeed() < baseMs, 'CRITICAL heat slows movement speed');
+
+  // Engaging Sandevistan before overheating gets violently crashed on Overheat!
+  g.player.statuses.sandevistan = 4;
+  const hpBeforeOverheat = g.player.hp;
+  g.addPlayerHeat(g.player.maxHeat); // Crosses 100% -> OVERHEAT + TORPOR!
+  assert.equal(g.isPlayerOverheated(), true, 'Hitting Max Heat triggers OVERHEAT');
+  assert.ok(g.player.statuses.overheat >= 5, 'Overheat lasts at least 5 turns');
+  assert.ok(g.player.statuses.torpor >= 5, 'Overheat inflicts TORPOR for 5 turns');
+  assert.equal(g.player.statuses.sandevistan, 0, 'Overheat crashes active Sandevistan');
+  assert.ok(g.player.hp < hpBeforeOverheat, 'Crossing Overheat inflicts immediate thermal shock damage');
+  assert.ok(g.getPlayerQuickness() <= baseQn - 40, 'Torpor severely slashes Quickness');
+  assert.ok(g.getPlayerMoveSpeed() <= Math.round(baseMs * 0.6), 'Torpor heavily reduces Move Speed');
+  assert.equal(g.triggerDash(1, 0), false, 'Torpor locks out Dodge-Dash');
+
+  // RAM regen is halted during Torpor
+  g.player.ram = 0;
+  g.onPlayerTurnEnd();
+  assert.equal(g.player.ram, 0, 'Torpor halts passive RAM regeneration');
+
+  // Cryo-Coolant Cell safely flushes Heat and clears both Overheat & Torpor
+  const coolItem = createConsumable('coolant');
+  g.addItemToInventory(g.player, coolItem);
+  assert.equal(g.useConsumable(coolItem.uid), true);
+  assert.equal(g.player.statuses.overheat, 0, 'Cryo-Coolant clears Overheat');
+  assert.equal(g.player.statuses.torpor, 0, 'Cryo-Coolant clears Torpor');
+
+  // 2. Overheated Cyberware Activation: ~25% chance to BLOW YOUR HEAD UP (bypasses Second Heart!)
+  let pops = 0;
+  const trials = 400;
+  for (let i = 0; i < trials; i++) {
+    const sim = new Game({ archetypeId: 'blade_dancer', seed: 9000 + i, mode: 'roleplay' });
+    sim.player.licenseCap = 20;
+    sim.addItemToInventory(sim.player, createCyberneticItem('sandevistan'));
+    sim.installCybernetic(sim.player.inventory.find((x) => x.cyberId === 'sandevistan').uid);
+    sim.addItemToInventory(sim.player, createCyberneticItem('biomonitor'));
+    sim.installCybernetic(sim.player.inventory.find((x) => x.cyberId === 'biomonitor').uid);
+    sim.enterSector(2, 1, 2);
+    sim.player.heat = sim.player.maxHeat;
+    sim.player.statuses.overheat = 5;
+    sim.player.statuses.torpor = 5;
+    sim.player.cooldowns.sandevistan_surge = 0;
+    assert.equal(sim.useAbility('sandevistan_surge'), true);
+    if (sim.player.headBlown) {
+      pops++;
+      assert.equal(sim.gameOver, true, 'Head explosion triggers Game Over even with Biomonitor & Roleplay mode');
+      assert.equal(sim.deathCause, 'CRANIAL DETONATION');
+      assert.ok(sim.currentSector.gore.some((d) => d.kind === 'skull_frag'), 'Head explosion leaves skull fragments in floor gore');
+      // Roleplay clone re-sleeve recovers cleanly
+      assert.equal(sim.resleeveCloneInHub(), true);
+      assert.equal(sim.player.headBlown, false);
+      assert.equal(sim.gameOver, false);
+    }
+  }
+  const popRate = pops / trials;
+  assert.ok(popRate >= 0.18 && popRate <= 0.32, `Overheated cyberware head-pop rate should be ~25% (got ${(popRate * 100).toFixed(1)}%)`);
+
+  // 3. Persistent Gore Splatter on combat hits, organic kills, robotic oil kills & Save/Load persistence!
+  const goreGame = new Game({ archetypeId: 'blade_dancer', seed: 4242 });
+  goreGame.enterSector(2, 1, 2);
+  goreGame.currentSector.gore = [];
+  const meatEnemy = instantiateEnemy('scav_punk', goreGame.player.x + 1, goreGame.player.y, 1, goreGame.rng);
+  meatEnemy.isRobotic = false;
+  meatEnemy.hp = 6;
+  goreGame.currentSector.enemies.push(meatEnemy);
+  goreGame.performPlayerMelee(meatEnemy, { guaranteedCrit: true });
+  assert.ok(goreGame.currentSector.gore.length >= 10, 'Killing organic enemy leaves persistent blood pool, streaks & gibs');
+  assert.ok(goreGame.currentSector.gore.some((d) => d.kind === 'pool'), 'Organic kill spawns a floor blood pool');
+  assert.ok(goreGame.currentSector.gore.some((d) => d.kind === 'gib'), 'Organic kill spawns flesh/bone gibs');
+
+  const roboEnemy = instantiateEnemy('auto_turret', goreGame.player.x, goreGame.player.y + 1, 1, goreGame.rng);
+  roboEnemy.isRobotic = true;
+  roboEnemy.hp = 5;
+  goreGame.currentSector.enemies.push(roboEnemy);
+  goreGame.handleEnemyDeath(roboEnemy, true);
+  assert.ok(goreGame.currentSector.gore.some((d) => d.kind === 'oil'), 'Robotic kill leaves hydraulic oil slicks instead of red blood');
+
+  // Gore splatters survive serialize/deserialize
+  const goreCountBefore = goreGame.currentSector.gore.length;
+  const restoredGore = Game.deserialize(goreGame.serialize());
+  assert.equal(restoredGore.currentSector.gore.length, goreCountBefore, 'Floor gore decals persist through Save/Load');
+
+  // 4. Verify Scarce Loot Economy (enemy kill drops ~16%, cybernetics/legendaries are genuinely rare)
+  const lootSim = new Game({ archetypeId: 'blade_dancer', seed: 7777 });
+  lootSim.enterSector(2, 1, 2);
+  let killDrops = 0;
+  const killTrials = 250;
+  for (let i = 0; i < killTrials; i++) {
+    lootSim.currentSector.items = [];
+    const e = instantiateEnemy('scav_punk', 20, 18, 1, lootSim.rng);
+    e.isBoss = false;
+    lootSim.handleEnemyDeath(e, true);
+    if (lootSim.currentSector.items.length > 0) killDrops++;
+  }
+  const killDropRate = killDrops / killTrials;
+  assert.ok(killDropRate >= 0.08 && killDropRate <= 0.26, `Scarce enemy kill drop rate should be ~16% (got ${(killDropRate * 100).toFixed(1)}%)`);
+});
+
+test('Per-Use Cyberware Heat (Sandevistan 20/s, Mantis 5/hit, Thrust-Ankles 20/dash), Multi-Slots, No License Cap, Heat-Sinked Clothes & Internal Coolant', () => {
+  const g = new Game({ archetypeId: 'blade_dancer', seed: 2077 });
+
+  // 1. 7 Cyberware Categories (soul, head, spine [ONLY 1 SLOT], dermal, skeletal, hands, legs) & ZERO license cap!
+  assert.equal(g.player.cybernetics.spine.length, 1, 'Spine has strictly 1 cyberware slot');
+  g.addItemToInventory(g.player, createCyberneticItem('sandevistan'));
+  g.addItemToInventory(g.player, createCyberneticItem('spider_rig'));
+  g.addItemToInventory(g.player, createCyberneticItem('reactive_shield'));
+  g.addItemToInventory(g.player, createCyberneticItem('optical_cloak'));
+  g.addItemToInventory(g.player, createCyberneticItem('biomonitor'));
+  g.addItemToInventory(g.player, createCyberneticItem('thruster_legs'));
+  g.addItemToInventory(g.player, createCyberneticItem('internal_coolant'));
+  g.addItemToInventory(g.player, createCyberneticItem('cyberdeck'));
+  g.addItemToInventory(g.player, createCyberneticItem('smart_optics'));
+  for (const cid of ['sandevistan', 'spider_rig', 'reactive_shield', 'optical_cloak', 'biomonitor', 'thruster_legs', 'internal_coolant', 'cyberdeck', 'smart_optics']) {
+    const it = g.player.inventory.find((x) => x.cyberId === cid);
+    assert.equal(g.installCybernetic(it.uid), true, `Installed ${cid} cleanly`);
+  }
+  // Single Spine slot enforces swap (spider_rig replaced sandevistan and returned sandevistan to backpack!)
+  assert.deepEqual(g.player.cybernetics.spine, ['spider_rig'], 'Spine holds strictly 1 implant (swaps cleanly)');
+  assert.ok(g.player.inventory.some((x) => x.cyberId === 'sandevistan'), 'Replaced Spine implant returned to backpack');
+  assert.equal(g.player.cybernetics.soul[0], 'cyberdeck', 'Soul holds brain implants like Cyberdeck');
+  assert.equal(g.player.cybernetics.head[0], 'smart_optics', 'Head holds optics implants');
+  assert.deepEqual(g.player.cybernetics.dermal, ['reactive_shield', 'optical_cloak'], 'Dermal holds skin/shield chrome');
+  assert.deepEqual(g.player.cybernetics.skeletal.slice(0, 2), ['biomonitor', 'internal_coolant'], 'Skeletal holds internal core/coolant chrome');
+  assert.equal(g.player.cybernetics.hands[0], 'mantis_blades', 'Hands holds arm/hand actuators');
+  assert.equal(g.player.cybernetics.legs[0], 'thruster_legs', 'Legs holds leg drives');
+  assert.equal(g.getCyberSlotsUsed(), 9, '9 total implants wired across the 7 body categories');
+
+  // 2. Thrust-Vector Ankles: +20 Heat per dash (and 0 Heat without them!)
+  g.enterSector(2, 1, 2);
+  g.player.heat = 0;
+  assert.equal(g.triggerDash(1, 0), true, 'Thrust-Vector Dash fires cleanly');
+  assert.equal(g.player.heat, 20, 'Thrust-Vector Ankles add exactly +20 Heat per dash');
+
+  // Remove thruster_legs in hub and verify human dodge-dash adds 0 Heat
+  g.enterSector(1, 1, 1);
+  assert.equal(g.removeCybernetic('legs:0'), true);
+  g.player.heat = 0;
+  g.player.rtDashCd = 0;
+  assert.equal(g.triggerDash(1, 0), true);
+  assert.equal(g.player.heat, 0, 'Normal human dodge-dash without Thrust-Vector Ankles adds 0 Heat');
+
+  // 3. Mantis Blades: +5 Heat per hit!
+  g.enterSector(2, 1, 2);
+  g.player.heat = 0;
+  g.player.equipment.mainHand = null; // use natural Mantis Monoblades
+  const dummy = instantiateEnemy('scav_punk', g.player.x + 1, g.player.y, 1, g.rng);
+  dummy.hp = 50;
+  dummy.baseAV = 0;
+  g.currentSector.enemies.push(dummy);
+  g.performPlayerMelee(dummy, { guaranteedCrit: true, skipOffhands: true, freeAction: true });
+  assert.equal(g.player.heat, 5, 'Mantis Blades add exactly +5 Heat per hit');
+
+  // 4. Sandevistan: +20 Heat/second continuous draw in real time!
+  const sdvGame = new Game({ archetypeId: 'samurai', seed: 3030 });
+  sdvGame.addItemToInventory(sdvGame.player, createCyberneticItem('sandevistan'));
+  assert.equal(sdvGame.installCybernetic(sdvGame.player.inventory.find((x) => x.cyberId === 'sandevistan').uid), true);
+  sdvGame.enterSector(2, 1, 2);
+  sdvGame.player.heat = 0;
+  sdvGame.player.baseHeatCool = 0; // isolate raw Sandevistan heat/s
+  assert.equal(sdvGame.useAbility('sandevistan_surge'), true);
+  const heatAfterEngage = sdvGame.player.heat; // +10 engage surge
+  // Simulate 1.0 second of real-time (20 frames * 0.05s)
+  for (let i = 0; i < 20; i++) sdvGame.updateRealtime(0.05, {});
+  assert.ok(Math.abs((sdvGame.player.heat - heatAfterEngage) - 20) < 0.5, `Sandevistan generates +20 Heat/s in real time (got ${(sdvGame.player.heat - heatAfterEngage).toFixed(2)})`);
+
+  // 5. Base Heat Dissipation (2/s; halved to 1/s when Overheated), Heat-Sinked Clothes (weak 0-1 AV, high Heat/s dissipation) & Internal Coolant Loop!
+  const baseDissipGame = new Game({ archetypeId: 'samurai', perkId: 'black_ops', seed: 4039 });
+  assert.equal(baseDissipGame.getPlayerHeatCoolRate(), 2, 'Base heat dissipation is 2/s');
+  baseDissipGame.player.statuses.overheat = 5;
+  assert.equal(baseDissipGame.getPlayerHeatCoolRate(), 1, 'Overheat halves base 2/s dissipation down to 1/s');
+
+  const coolGame = new Game({ archetypeId: 'samurai', seed: 4040 });
+  coolGame.player.equipment.body = null;
+  coolGame.player.equipment.headgear = null;
+  coolGame.player.equipment.cloak = null;
+  coolGame.player.equipment.boots = null;
+  const baseAV = coolGame.getPlayerAV();
+  const baseCool = coolGame.getPlayerHeatCoolRate();
+
+  const hoodie = ARMOR_TEMPLATES.find((a) => a.id === 'cryo_mesh_hoodie');
+  const cowl = ARMOR_TEMPLATES.find((a) => a.id === 'coolant_cowl');
+  const cloak = ARMOR_TEMPLATES.find((a) => a.id === 'vented_cloak');
+  assert.ok(hoodie && cowl && cloak, 'Heat-sinked street clothes exist in ARMOR_TEMPLATES');
+  assert.equal(hoodie.av, 0, 'Cryo-Weave Mesh Hoodie has weak 0 AV');
+  coolGame.player.equipment.body = { ...hoodie, uid: 'hs_body', kind: 'armor' };
+  coolGame.player.equipment.headgear = { ...cowl, uid: 'hs_head', kind: 'armor' };
+  coolGame.player.equipment.cloak = { ...cloak, uid: 'hs_cloak', kind: 'armor' };
+  coolGame.recalcPlayerStats(coolGame.player, false);
+  assert.equal(coolGame.getPlayerAV(), baseAV, 'Heat-sinked clothes add 0 AV (weak armor trade-off)');
+  assert.equal(coolGame.getPlayerHeatCoolRate(), baseCool + 4 + 3 + 4, 'Heat-sinked clothes boost Heat/s cooling on scaled curve');
+
+  // Internal Coolant cyberware occupies a Skeletal slot, adds +7/s cooling, +25 Max Heat, and blocks Critical-tier burn!
+  const coolBeforeImplant = coolGame.getPlayerHeatCoolRate();
+  const maxHeatBeforeImplant = coolGame.player.maxHeat;
+  coolGame.addItemToInventory(coolGame.player, createCyberneticItem('internal_coolant'));
+  assert.equal(coolGame.installCybernetic(coolGame.player.inventory.find((x) => x.cyberId === 'internal_coolant').uid), true);
+  assert.equal(coolGame.player.cybernetics.skeletal[0], 'internal_coolant', 'Internal Coolant occupies a Skeletal cyberware slot');
+  assert.equal(coolGame.getPlayerHeatCoolRate(), coolBeforeImplant + 7, 'Internal Coolant adds +7 Heat/s passive cooling');
+  assert.equal(coolGame.player.maxHeat, maxHeatBeforeImplant + 25, 'Internal Coolant adds +25 Max Heat');
+
+  // Verify Internal Coolant blocks Critical-tier burn damage!
+  coolGame.enterSector(2, 1, 2);
+  coolGame.player.heat = Math.round(coolGame.player.maxHeat * 0.8);
+  const hpBeforeCrit = coolGame.player.hp;
+  coolGame.onPlayerTurnEnd({ fromRealtime: true });
+  assert.equal(coolGame.player.hp, hpBeforeCrit, 'Internal Coolant Thermal Governor prevents Critical-tier HP burn');
+
+  // 6. Drone Bay raised Heat cost (+32) & Drone Damage -> Player Heat Neural Feedback!
+  const droneGame = new Game({ archetypeId: 'rigger', traitIds: [], seed: 7070 });
+  droneGame.enterSector(2, 1, 2);
+  droneGame.player.heat = 0;
+  assert.equal(droneGame.useAbility('deploy_gun_drone'), true, 'Deployed Gun-Drone cleanly');
+  const drone = droneGame.currentSector.enemies.find((e) => e.isAlly && e.templateId === 'gun_drone');
+  assert.ok(drone, 'Fabricated allied Gun-Drone exists on map');
+  assert.ok(droneGame.player.heat >= 30, `Deploying Gun-Drone spikes Heat (got ${droneGame.player.heat})`);
+
+  droneGame.player.heat = 10;
+  droneGame.applyDirectDamage(drone, 24, 'kinetic', 'Corp Enforcer', false);
+  assert.equal(droneGame.player.heat, 34, 'Any damage dealt to allied drone (24) is dealt directly as Heat (+24) to player');
+});
+
+test('Qud-Style Point-Buy Traits & Defects (Budget, Conflicts, Thermal Overclock, Vampiric Nanophages, Defects & Save/Load)', () => {
+  // 1. Point-buy budget math & mutual exclusion conflicts
+  const okBuild = getTraitBuildSummary(['thermal_overclock', 'vampiric_nanites', 'adrenal_glands', 'faulty_heatsink']);
+  // 3 + 3 + 3 - 3 = 6 spent -> 0 remaining, 1 defect -> VALID!
+  assert.equal(okBuild.spent, TRAIT_POINT_BUDGET, 'Defect funds an extra 3-point trait cleanly');
+  assert.equal(okBuild.remaining, 0);
+  assert.equal(okBuild.defectCount, 1);
+  assert.equal(okBuild.valid, true);
+
+  const overBuild = getTraitBuildSummary(['thermal_overclock', 'vampiric_nanites', 'adrenal_glands']);
+  assert.equal(overBuild.valid, false, 'Overspending budget without defects is invalid');
+
+  assert.equal(areTraitsConflicting('cryo_veins', 'faulty_heatsink'), true, 'Cryo-Vascular Shunt conflicts with Faulty Heatsink');
+  assert.equal(areTraitsConflicting('emp_insulated', 'emp_vulnerability'), true, 'Faraday Bone-Lacing conflicts with Unshielded Bus');
+
+  // 2. Faulty Heatsink defect drops cooling to 1/s nominal (0.5/s overheated!) & Thermal Overclock boosts WARM/CRITICAL!
+  const hotGame = new Game({
+    archetypeId: 'samurai',
+    traitIds: ['thermal_overclock', 'vampiric_nanites', 'faulty_heatsink'],
+    seed: 5150,
+  });
+  assert.equal(hotGame.getPlayerHeatCoolRate(), 1, 'Faulty Heatsink cuts base cooling from 2/s to 1/s');
+  hotGame.player.heat = Math.round(hotGame.player.maxHeat * 0.55); // WARM
+  const warmHs = hotGame.getPlayerHeatState();
+  assert.equal(warmHs.tier, 'warm');
+  assert.equal(warmHs.damageMult, 1.25, 'Thermal Overclock grants +25% weapon damage when WARM');
+  assert.equal(warmHs.pvBonus, 3, 'Thermal Overclock adds +2 PV on top of +1 WARM PV');
+  assert.equal(warmHs.moveMult, 1.0, 'Thermal Overclock negates WARM move speed penalty');
+
+  hotGame.player.statuses.overheat = 5;
+  assert.equal(hotGame.getPlayerHeatCoolRate(), 0.5, 'Faulty Heatsink drops to 0.5/s cooling when Overheated');
+  hotGame.player.statuses.overheat = 0;
+
+  // 3. Sanguine Nanophages heals HP and vents 8 Heat on organic enemy kill
+  hotGame.enterSector(2, 1, 2);
+  hotGame.player.hp = 20;
+  hotGame.player.heat = 40;
+  const scav = instantiateEnemy('scav_punk', hotGame.player.x + 1, hotGame.player.y, 1, hotGame.rng);
+  hotGame.currentSector.enemies.push(scav);
+  hotGame.handleEnemyDeath(scav, true);
+  assert.ok(hotGame.player.hp > 20, 'Sanguine Nanophages restores HP on organic kill');
+  assert.equal(hotGame.player.heat, 32, 'Sanguine Nanophages vents 8 Heat on organic kill');
+
+  // 4. Med-Gel Allergy defect reduces MaxDoc healing and adds +12 Heat; Faraday Bone-Lacing halves Electric damage!
+  const allergyGame = new Game({
+    archetypeId: 'samurai',
+    traitIds: ['emp_insulated', 'tonic_allergy'],
+    seed: 6160,
+  });
+  allergyGame.player.hp = 10;
+  allergyGame.player.heat = 0;
+  const med = allergyGame.player.inventory.find((i) => i.id === 'maxdoc') || createConsumable('maxdoc');
+  if (!allergyGame.player.inventory.includes(med)) allergyGame.addItemToInventory(allergyGame.player, med);
+  assert.equal(allergyGame.useConsumable(med.uid), true);
+  assert.ok(allergyGame.player.heat >= 10, 'Med-Gel Allergy spikes Heat on MaxDoc injection');
+
+  const hpBeforeShock = allergyGame.player.hp;
+  allergyGame.applyDirectDamage(allergyGame.player, 20, 'electric', 'Arc Test', false);
+  assert.equal(hpBeforeShock - allergyGame.player.hp, 10, 'Faraday Bone-Lacing cuts Electric damage in half');
+
+  // 5. Save/Load preserves Qud traits array cleanly
+  const restored = Game.deserialize(hotGame.serialize());
+  assert.deepEqual(restored.player.traits, ['thermal_overclock', 'vampiric_nanites', 'faulty_heatsink']);
+  assert.equal(restored.getPlayerHeatCoolRate(), 1);
+});
+
+test('Faction Provocation, Neutral Megabuilding Floor Access, Organic City Map, Randomized Faction NPCs, Ripperdoc Lockdown & 10 New Cyberware Variants', () => {
+  // 1. Neutral faction standing grants full elevator access to ALL floors & clears entrance guards!
+  const synGame = new Game({ archetypeId: 'samurai', traitIds: ['street_hustler'], seed: 8080 });
+  assert.ok(synGame.factions.syndicate >= 0, 'Sprawl Fixer Ties makes player Neutral with Neo-Syndicate');
+  // Enter Neo-Syndicate megabuilding (2,1 = Chrome Bazaar Ruins)
+  synGame.enterSector(2, 1, 1);
+  assert.equal(synGame.currentSector.controllingFaction, 'syndicate', 'Chrome Bazaar Ruins controlled by Neo-Syndicate');
+  assert.equal(synGame.isBuildingEntranceBlocked(synGame.currentSector), false, 'Neutral standing allows free entry past guards');
+  const floors = synGame.getAvailableElevatorFloors();
+  assert.equal(floors.every((f) => f.unlocked && f.factionAccess), true, 'Neutral faction standing unlocks ALL megabuilding floors');
+
+  // 2. Attacking a neutral Syndicate member immediately drops rep, turns Syndicate HOSTILE, & triggers aggro!
+  synGame.enterSector(2, 1, 2);
+  const synMember = synGame.currentSector.enemies.find((e) => e.faction === 'syndicate' && e.hp > 0);
+  assert.ok(synMember, 'Syndicate megabuilding upper floor populated with Syndicate members');
+  assert.equal(synGame.isHostileToPlayer(synMember), false, 'Syndicate member starts non-hostile while Neutral');
+  synGame.applyDirectDamage(synMember, 8, 'kinetic', 'Player Attack', true);
+  assert.ok(synGame.factions.syndicate < 0, 'Attacking neutral faction member drops rep into Hostile');
+  assert.equal(synGame.isHostileToPlayer(synMember), true, 'Faction immediately turns hostile on attack');
+  assert.equal(synMember.alerted, true, 'Attacked faction members immediately aggro');
+
+  // 3. Organic City Map has organic coords, links & faction ownership on every district
+  const dA = synGame.worldMap[1][1];
+  const dB = synGame.worldMap[1][2];
+  assert.ok(Number.isFinite(dA.mapX) && Number.isFinite(dA.mapY) && Array.isArray(dA.links) && dA.links.length > 0, 'Organic city nodes & transit links exist');
+  assert.ok(dA.ownerFaction && dB.ownerFaction, 'Every district has a controlling faction');
+
+  // 4. Randomized Faction NPCs per megabuilding belonging to its controlling faction
+  const npcGame = new Game({ archetypeId: 'samurai', traitIds: [], seed: 9090 });
+  npcGame.enterSector(0, 1, 1); // Scrapheap Row (scavs)
+  const scavNpcs = npcGame.currentSector.npcs.filter((n) => n.isGuard || n.isFactionNpc);
+  assert.ok(scavNpcs.length >= 4, 'Megabuilding spawns randomized faction guards & ambient personnel');
+  assert.equal(scavNpcs.every((n) => n.faction === 'scavs'), true, 'All megabuilding faction NPCs belong to controlling faction');
+  npcGame.enterSector(4, 1, 1); // Alloy Press 3 (omnicorp)
+  const corpNpcs = npcGame.currentSector.npcs.filter((n) => n.isGuard || n.isFactionNpc);
+  assert.equal(corpNpcs.every((n) => n.faction === 'omnicorp'), true, 'OmniCorp megabuilding spawns OmniCorp NPCs');
+  assert.notEqual(scavNpcs[0].name, corpNpcs[0].name, 'Different megabuildings spawn distinct randomized NPCs');
+
+  // 5. Ripperdoc Clinic Lockdown during combat, auto-reopen after combat, & Global -250 Rep on killing a Ripperdoc!
+  const ripGame = new Game({ archetypeId: 'samurai', traitIds: [], seed: 9191 });
+  const hubSec = ripGame.currentSector;
+  const ripper = hubSec.npcs.find((n) => n.role === 'ripperdoc');
+  assert.ok(ripper, 'Ripperdoc present in Rust Market');
+  ripGame.triggerRipperClinicLockdown(hubSec);
+  assert.equal(hubSec.clinicLocked, true, 'Ripperdoc seals clinic during fighting');
+  assert.equal(hubSec.tiles[hubSec.ripperClinicDoors[0].y * hubSec.width + hubSec.ripperClinicDoors[0].x], TILES.DOOR_LOCKED, 'Clinic door turns into DOOR_LOCKED');
+  assert.equal(ripGame.canInstallCyberneticsHere(), false, 'Cannot install chrome while clinic is locked down');
+
+  // Once fighting is over, lockdown expires and clinic unlocks automatically!
+  ripGame.updateRipperClinicLockdown(hubSec, 10);
+  assert.equal(hubSec.clinicLocked, false, 'Ripperdoc clinic reopens once fighting ends');
+  assert.equal(hubSec.tiles[hubSec.ripperClinicDoors[0].y * hubSec.width + hubSec.ripperClinicDoors[0].x], TILES.DOOR_OPEN, 'Clinic door unseals to DOOR_OPEN');
+
+  // Killing a Ripperdoc inflicts -250 Rep across EVERY faction!
+  const repBefore = { ...ripGame.factions };
+  ripGame.applyDirectDamage(ripper, 999, 'kinetic', 'Player', true);
+  for (const fid of Object.keys(repBefore)) {
+    assert.ok(ripGame.factions[fid] <= repBefore[fid] - 250, `Killing Ripperdoc drops ${fid} rep by at least 250`);
+  }
+
+  // 6. All 3 New Cyberdecks (Pyro Burn, EMP Static-Blind, Cranial Cascade Chain + Player Overheat Risk) & Other New Cyberware!
+  const deckGame = new Game({ archetypeId: 'netrunner', traitIds: [], seed: 9292 });
+  // Swap cyberdeck -> cyberdeck_pyro
+  deckGame.addItemToInventory(deckGame.player, createCyberneticItem('cyberdeck_pyro'));
+  assert.equal(deckGame.installCybernetic(deckGame.player.inventory.find((i) => i.cyberId === 'cyberdeck_pyro').uid, 'soul:0'), true);
+  deckGame.addItemToInventory(deckGame.player, createCyberneticItem('cyberdeck_emp'));
+  assert.equal(deckGame.installCybernetic(deckGame.player.inventory.find((i) => i.cyberId === 'cyberdeck_emp').uid, 'soul:1'), true);
+  deckGame.enterSector(2, 1, 2);
+  deckGame.player.ram = 30;
+  deckGame.player.heat = 0;
+
+  const targetA = instantiateEnemy('scav_gunner', deckGame.player.x + 2, deckGame.player.y, 1, deckGame.rng);
+  targetA.hp = 80;
+  deckGame.currentSector.enemies.push(targetA);
+  assert.equal(deckGame.useAbility('hack_pyro_burn', targetA.x, targetA.y), true, 'Pyro Cyberdeck Thermal Overwrite fires');
+  assert.ok(targetA.statuses.burn >= 4, 'Pyro Cyberdeck inflicts Burn DoT');
+
+  const targetB = instantiateEnemy('scav_gunner', deckGame.player.x + 3, deckGame.player.y, 1, deckGame.rng);
+  targetB.hp = 80;
+  deckGame.currentSector.enemies.push(targetB);
+  assert.equal(deckGame.useAbility('hack_static_blind', targetB.x, targetB.y), true, 'EMP Cyberdeck Optic-Arc Scramble fires');
+  assert.ok(targetB.statuses.blind >= 4, 'EMP Cyberdeck inflicts Optic Scramble (-6 Accuracy)');
+
+  // Cranial Cascade: chains across clustered foes and spikes +18 Heat per jump into player!
+  deckGame.enterSector(1, 1, 1);
+  deckGame.addItemToInventory(deckGame.player, createCyberneticItem('cyberdeck_cascade'));
+  assert.equal(deckGame.installCybernetic(deckGame.player.inventory.find((i) => i.cyberId === 'cyberdeck_cascade').uid, 'soul:0'), true);
+  deckGame.enterSector(2, 1, 2);
+  deckGame.currentSector.enemies = [];
+  const c1 = instantiateEnemy('scav_punk', deckGame.player.x + 2, deckGame.player.y, 1, deckGame.rng);
+  const c2 = instantiateEnemy('scav_punk', deckGame.player.x + 4, deckGame.player.y, 1, deckGame.rng);
+  const c3 = instantiateEnemy('scav_punk', deckGame.player.x + 6, deckGame.player.y, 1, deckGame.rng);
+  c1.hp = 15; c2.hp = 15; c3.hp = 15;
+  deckGame.currentSector.enemies.push(c1, c2, c3);
+  deckGame.player.ram = 30;
+  deckGame.player.heat = 0;
+  assert.equal(deckGame.useAbility('hack_cranial_cascade', c1.x, c1.y), true, 'Cranial Cascade fires');
+  assert.equal(c1.hp, 0, 'Cranial Cascade pops primary victim');
+  assert.equal(c2.hp, 0, 'Cranial Cascade chains to 2nd victim');
+  assert.equal(c3.hp, 0, 'Cranial Cascade chains to 3rd victim');
+  assert.ok(deckGame.player.heat >= 55, `Cranial Cascade chain spikes heavy feedback Heat into player (got ${deckGame.player.heat})`);
+
+  // Verify remaining new cyberware variants install cleanly into their categories
+  const varGame = new Game({ archetypeId: 'samurai', traitIds: [], seed: 9393 });
+  for (const cid of ['kestrel_recon_eye', 'berserk_spine', 'subdermal_carapace', 'titanium_bones', 'gorilla_arms', 'monowire_whip', 'lynx_paws']) {
+    const it = createCyberneticItem(cid);
+    varGame.addItemToInventory(varGame.player, it);
+    assert.equal(varGame.installCybernetic(it.uid), true, `Installed new cyberware variant ${cid}`);
+  }
+  assert.equal(varGame.player.cybernetics.spine[0], 'berserk_spine', 'Berserk occupies single Spine slot');
+  assert.equal(varGame.useAbility('berserk_overdrive'), true, 'Berserk Overdrive activates');
+  assert.ok(varGame.player.statuses.berserk >= 5);
+  assert.equal(varGame.useAbility('ballistic_lock'), true, 'Ballistic Lock activates');
+  assert.ok(varGame.player.statuses.ballisticLock >= 3);
 });
 
 console.log(`\nALL ${passed} SIMULATION TEST SUITES PASSED! ✓`);

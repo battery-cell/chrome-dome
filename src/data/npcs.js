@@ -54,7 +54,7 @@ export const NPC_DEFINITIONS = [
     districtName: 'Rust Market Blvd',
     wx: 1, wy: 1, depth: 1,
     specialty: 'Mobility, Blades & Field Surgery',
-    cyberStock: ['mantis_blades', 'grapple_winch', 'thruster_legs', 'autodoc_rig'],
+    cyberStock: ['mantis_blades', 'gorilla_arms', 'grapple_winch', 'thruster_legs', 'lynx_paws', 'autodoc_rig', 'internal_coolant', 'cyberdeck_pyro'],
     openHoursText: '07:00 – 22:00',
     schedule: [
       { start: 7,  end: 13, x: 14, y: 10, activity: 'Operating Ripperdoc Clinic', open: true },
@@ -84,7 +84,7 @@ export const NPC_DEFINITIONS = [
     wx: 1, wy: 1, depth: 1,
     specialty: 'Street Firearms, Shotguns, Meds & Cells',
     gunStock: ['street_pistol', 'sawed_off', 'micro_smg', 'flechette_shotgun', 'knuckle_dusters', 'cyber_machete', 'vibro_knife', 'shock_baton'],
-    armorStock: ['street_hoodie', 'synth_jacket', 'ballistic_helm', 'holo_visor', 'mag_boots'],
+    armorStock: ['street_hoodie', 'cryo_mesh_hoodie', 'coolant_cowl', 'exhaust_boots', 'synth_jacket', 'ballistic_helm', 'holo_visor', 'mag_boots'],
     modStock: ['mod_compensator', 'mod_serrated', 'mod_ablative'],
     consumableStock: ['maxdoc', 'coolant', 'ammo_pack', 'frag_grenade', 'flashbang'],
     openHoursText: '06:00 – 21:00',
@@ -230,7 +230,7 @@ export const NPC_DEFINITIONS = [
     districtName: 'Rust Undercity (Layer 2)',
     wx: 1, wy: 1, depth: 2,
     specialty: 'Apex Spine, Quantum & Boss-Tier Chrome',
-    cyberStock: ['sandevistan', 'chrono_tether', 'spider_rig', 'biomonitor'],
+    cyberStock: ['sandevistan', 'berserk_spine', 'chrono_tether', 'cyberdeck_cascade', 'spider_rig', 'biomonitor', 'monowire_whip'],
     openHoursText: '20:00 – 06:00 (Night Market)',
     schedule: [
       { start: 20, end: 6,  x: 16, y: 14, activity: 'Running Undercity Quantum Table', open: true },
@@ -289,7 +289,7 @@ export const NPC_DEFINITIONS = [
     districtName: 'Neon Alley (1,0)',
     wx: 1, wy: 0, depth: 1,
     specialty: 'Cyberdecks, Optical Cloaks, Smart-Optics & Drones',
-    cyberStock: ['cyberdeck', 'optical_cloak', 'smart_optics', 'drone_bay'],
+    cyberStock: ['cyberdeck', 'cyberdeck_pyro', 'cyberdeck_emp', 'cyberdeck_cascade', 'optical_cloak', 'smart_optics', 'kestrel_recon_eye', 'drone_bay', 'internal_coolant'],
     openHoursText: '18:00 – 08:00 (Night Shift)',
     schedule: [
       { start: 18, end: 8,  x: 10, y: 8,  activity: 'Running Net-Clinic in Safe Alcove', open: true },
@@ -320,7 +320,7 @@ export const NPC_DEFINITIONS = [
     wx: 1, wy: 2, depth: 1,
     specialty: 'Smart-Pistols, EMP Carbines, Mono-Katanas & Stealth Gear',
     gunStock: ['heavy_revolver', 'smart_pistol', 'burst_rifle', 'emp_carbine', 'monokatana', 'riot_maul', 'chain_ripper'],
-    armorStock: ['stealth_shroud', 'optic_shroud', 'shield_belt', 'kevlar_trench', 'sprint_greaves'],
+    armorStock: ['radiator_trench', 'vented_cloak', 'stealth_shroud', 'optic_shroud', 'shield_belt', 'kevlar_trench', 'sprint_greaves'],
     modStock: ['mod_smart', 'mod_overcharge', 'mod_reflex'],
     consumableStock: ['adrenaline_shot', 'stim', 'flashbang', 'emp_grenade', 'maxdoc', 'ammo_pack'],
     openHoursText: '12:00 – 02:00',
@@ -352,7 +352,7 @@ export const NPC_DEFINITIONS = [
     districtName: 'Mech Hangar B (3,2)',
     wx: 3, wy: 2, depth: 1,
     specialty: 'Shield Cores, Biomonitors, Plasma Vents & Spider-Rigs',
-    cyberStock: ['reactive_shield', 'biomonitor', 'plasma_vent', 'spider_rig'],
+    cyberStock: ['reactive_shield', 'subdermal_carapace', 'biomonitor', 'titanium_bones', 'plasma_vent', 'gorilla_arms', 'berserk_spine', 'spider_rig', 'internal_coolant'],
     openHoursText: '10:00 – 02:00',
     schedule: [
       { start: 10, end: 2,  x: 10, y: 8,  activity: 'Welding Heavy Chrome in Hangar Bay', open: true },

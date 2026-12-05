@@ -797,6 +797,121 @@ const CYBER_DRAWERS = {
     b.set(9, 8, C.WHITE);
     b.set(23, 23, C.CYAN_2);
   },
+
+  // 15. INTERNAL COOLANT LOOP — Twin frosted cryo-gel reservoirs, copper radiator fins & central micro-chiller pump
+  internal_coolant(b) {
+    // Central thoracic micro-chiller manifold
+    b.bevel(11, 5, 10, 22, C.STEEL_1, C.STEEL_3, C.STEEL_0);
+    // Horizontal copper-steel radiator fins across core
+    for (let y = 7; y <= 23; y += 3) {
+      b.rect(12, y, 8, 2, C.STEEL_0);
+      b.rect(13, y, 6, 1, C.COPPER_2);
+    }
+    // Left & right translucent frosted cryo-gel cylinders
+    b.bevel(4, 7, 6, 18, C.SKY_0, C.SKY_2, C.STEEL_0);
+    b.rect(5, 9, 4, 14, C.CYAN_1);
+    b.rect(6, 10, 2, 12, C.CYAN_2);
+    b.rect(6, 11, 1, 8, C.WHITE);
+
+    b.bevel(22, 7, 6, 18, C.SKY_0, C.SKY_2, C.STEEL_0);
+    b.rect(23, 9, 4, 14, C.CYAN_1);
+    b.rect(24, 10, 2, 12, C.CYAN_2);
+    b.rect(24, 11, 1, 8, C.WHITE);
+
+    // Top & bottom curved vascular coolant manifolds connecting tanks to chiller
+    b.line(7, 6, 12, 4, C.STEEL_3, 2);
+    b.line(24, 6, 19, 4, C.STEEL_3, 2);
+    b.line(7, 25, 12, 27, C.STEEL_3, 2);
+    b.line(24, 25, 19, 27, C.STEEL_3, 2);
+    b.rect(12, 3, 8, 2, C.CYAN_2);
+    b.rect(12, 27, 8, 2, C.CYAN_2);
+
+    // Glowing frost core snowflake/pump indicator
+    b.circle(15.5, 15.5, 3.6, C.SKY_0);
+    b.circle(15.5, 15.5, 2.5, C.CYAN_2);
+    b.rect(15, 13, 2, 6, C.WHITE);
+    b.rect(13, 15, 6, 2, C.WHITE);
+  },
+
+  cyberdeck_pyro(b) {
+    CYBER_DRAWERS.cyberdeck(b);
+    b.rect(8, 10, 16, 8, C.ORANGE_1 || '#ea580c');
+    b.rect(10, 12, 12, 4, '#facc15');
+    b.rect(13, 13, 6, 2, C.WHITE);
+  },
+
+  cyberdeck_emp(b) {
+    CYBER_DRAWERS.cyberdeck(b);
+    b.rect(8, 10, 16, 8, C.SKY_0);
+    b.rect(10, 12, 12, 4, C.CYAN_2);
+    b.line(9, 14, 15, 11, C.WHITE, 1);
+    b.line(15, 11, 17, 16, C.WHITE, 1);
+    b.line(17, 16, 23, 13, C.WHITE, 1);
+  },
+
+  cyberdeck_cascade(b) {
+    CYBER_DRAWERS.cyberdeck(b);
+    b.rect(8, 10, 16, 9, '#7f1d1d');
+    b.circle(16, 14, 3.5, '#ff1f44');
+    b.rect(14, 13, 1, 2, C.WHITE);
+    b.rect(17, 13, 1, 2, C.WHITE);
+  },
+
+  kestrel_recon_eye(b) {
+    CYBER_DRAWERS.smart_optics(b);
+    b.circle(16, 15, 4.2, '#f59e0b');
+    b.circle(16, 15, 2.0, C.WHITE);
+  },
+
+  berserk_spine(b) {
+    CYBER_DRAWERS.sandevistan(b);
+    for (let y = 7; y <= 24; y += 4) {
+      b.rect(13, y, 6, 2, '#ef4444');
+    }
+    b.rect(15, 6, 2, 20, '#fca5a5');
+  },
+
+  subdermal_carapace(b) {
+    b.bevel(6, 5, 20, 22, C.STEEL_2, C.STEEL_3, C.STEEL_0);
+    b.bevel(9, 8, 14, 16, C.STEEL_1, C.STEEL_2, C.STEEL_0);
+    b.rect(11, 10, 10, 2, C.WHITE);
+    b.rect(11, 15, 10, 2, C.STEEL_3);
+    b.rect(11, 20, 10, 2, C.STEEL_3);
+  },
+
+  titanium_bones(b) {
+    b.rect(13, 5, 6, 22, C.STEEL_2);
+    b.circle(12, 7, 3.5, C.STEEL_3);
+    b.circle(20, 7, 3.5, C.STEEL_3);
+    b.circle(12, 25, 3.5, C.STEEL_3);
+    b.circle(20, 25, 3.5, C.STEEL_3);
+    b.rect(15, 8, 2, 16, C.WHITE);
+  },
+
+  gorilla_arms(b) {
+    b.bevel(6, 7, 20, 16, C.STEEL_1, C.STEEL_3, C.STEEL_0);
+    b.rect(8, 9, 4, 5, '#fb923c');
+    b.rect(14, 9, 4, 5, '#fb923c');
+    b.rect(20, 9, 4, 5, '#fb923c');
+    b.rect(9, 17, 14, 4, C.STEEL_0);
+    b.rect(11, 18, 10, 2, '#facc15');
+  },
+
+  monowire_whip(b) {
+    b.circle(12, 20, 6, C.STEEL_1);
+    b.circle(12, 20, 3, '#f43f5e');
+    b.line(15, 16, 24, 7, '#f43f5e', 2);
+    b.line(24, 7, 18, 5, '#fb923c', 2);
+    b.line(18, 5, 26, 13, C.WHITE, 1);
+  },
+
+  lynx_paws(b) {
+    CYBER_DRAWERS.thruster_legs(b);
+    b.rect(9, 12, 4, 11, '#a78bfa');
+    b.rect(19, 12, 4, 11, '#a78bfa');
+    b.rect(10, 22, 2, 3, C.WHITE);
+    b.rect(20, 22, 2, 3, C.WHITE);
+  },
 };
 
 export function hasCyberSprite32(key) {

@@ -36,6 +36,7 @@ class GameController {
     this.mouseClientX = null;
     this.mouseClientY = null;
     this.hudSyncAccum = 0;
+    this.gameOverModalDelay = 0;
     this.lastTime = performance.now();
 
     this.bindUI();
@@ -181,6 +182,7 @@ class GameController {
   startNewGame(options) {
     this.stopAutoExplore();
     this.cancelTargeting();
+    this.gameOverModalDelay = 0;
     this.game = new Game({ ...options, autoPickup: this.prefs.autoPickup || 'consumables' });
     this.saveGame(true);
     this.refreshUI();
@@ -203,7 +205,11 @@ class GameController {
       this.saveGame(true, true);
     }
     if (this.game.gameOver && !this.modals.isOpen()) {
-      this.modals.open('gameover');
+      if (this.game.player?.headBlown) {
+        if (this.gameOverModalDelay <= 0) this.gameOverModalDelay = 1.25;
+      } else {
+        this.modals.open('gameover');
+      }
     }
 
     renderHUD(this.game, this);
@@ -718,7 +724,11 @@ class GameController {
           }
           if (this.game.gameOver && !this.modals.isOpen()) {
             this.clearHeldInput();
-            this.modals.open('gameover');
+            if (this.game.player?.headBlown) {
+              if (this.gameOverModalDelay <= 0) this.gameOverModalDelay = 1.25;
+            } else {
+              this.modals.open('gameover');
+            }
           }
 
           // Smooth throttled HUD refresh (~6 Hz max so DOM never thrashes at 60 FPS!)
@@ -727,6 +737,12 @@ class GameController {
             this.hudSyncAccum = 0;
             renderHUD(this.game, this);
             if (this.hoverTile) renderInspector(this.game, this.hoverTile);
+          }
+        } else if (this.game.gameOver && !this.modals.isOpen() && this.gameOverModalDelay > 0) {
+          this.gameOverModalDelay -= dt;
+          if (this.gameOverModalDelay <= 0) {
+            this.gameOverModalDelay = 0;
+            this.modals.open('gameover');
           }
         }
         this.renderer.render(this.game, dt, now / 1000);

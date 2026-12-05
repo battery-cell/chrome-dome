@@ -105,6 +105,38 @@ const DISTRICT_NAMES = [
   ['Toxic Outflow', 'Dead-Drop Tunnels', 'Foundry Scrapyard', 'Turbine Hall', 'Spire Garrison', 'Black-ICE Nexus', 'Spire Crown'],
 ];
 
+// Controlling faction per city district (Neo-Syndicate controls key neon/bazaar blocks, Chrome Scavs hold outer slums, etc.)
+const DISTRICT_FACTIONS = [
+  ['scavs',    'syndicate',   'rogue_ai', 'rogue_ai', 'omnicorp', 'omnicorp', 'omnicorp'],
+  ['scavs',    'free_runners','syndicate','rogue_ai', 'omnicorp', 'omnicorp', 'omnicorp'],
+  ['scavs',    'syndicate',   'rogue_ai', 'omnicorp', 'omnicorp', 'omnicorp', 'omnicorp'],
+  ['syndicate','rogue_ai',    'rogue_ai', 'omnicorp', 'omnicorp', 'omnicorp', 'omnicorp'],
+  ['rogue_ai', 'rogue_ai',    'scavs',    'omnicorp', 'omnicorp', 'omnicorp', 'omnicorp'],
+];
+
+// Organic megacity 2D map coordinates (0..1000 x 0..560) curving naturally around the Neon Canal & Spire Peninsula!
+const ORGANIC_CITY_COORDS = [
+  // Row 0 (North Rim & Elevated Docks)
+  [[78, 72],  [215, 58],  [362, 74],  [512, 62],  [654, 86],  [794, 70],  [922, 92]],
+  // Row 1 (Rust Market & Mid-Sprawl Spine)
+  [[62, 184], [202, 168], [344, 188], [488, 174], [634, 198], [774, 176], [916, 194]],
+  // Row 2 (Central Neon Strip & Spire Approach)
+  [[92, 294], [238, 282], [386, 304], [528, 286], [668, 308], [802, 284], [932, 296]],
+  // Row 3 (Canal Basin & Industrial Foundry)
+  [[70, 412], [206, 404], [356, 424], [504, 398], [648, 422], [786, 404], [918, 416]],
+  // Row 4 (South Outflow & Spire Garrison)
+  [[112, 514],[264, 520], [414, 512], [556, 522], [696, 512], [826, 520], [936, 508]],
+];
+
+export function getDistrictFaction(wx, wy, biomeId = 'slums') {
+  const f = DISTRICT_FACTIONS[wy]?.[wx];
+  if (f) return f;
+  if (biomeId === 'hub') return 'free_runners';
+  if (biomeId === 'sewers') return 'rogue_ai';
+  if (biomeId === 'foundry' || biomeId === 'spire') return 'omnicorp';
+  return 'scavs';
+}
+
 export function getLayerName(biomeId, depth) {
   if (biomeId === 'hub') {
     if (depth === 1) return 'FL-01 // Street Boulevard';
@@ -139,17 +171,22 @@ export function getBuildingProfile(district, biome) {
   const maxDepth = b.maxDepth || 4;
   const goesDown = b.id === 'hub' || b.id === 'sewers';
 
+  const ownerFaction = district?.ownerFaction || getDistrictFaction(district?.wx ?? 0, district?.wy ?? 0, b.id);
   let buildingName = `${dName} Megablock`;
   let buildingType = 'MEGABLOCK HAB-TOWER';
-  let guardFaction = 'Chrome Scavs';
+  let guardFaction = ownerFaction === 'syndicate' ? 'Neo-Syndicate' : 'Chrome Scavs';
   if (b.id === 'hub') {
     buildingName = 'Rust Undercity Lift House';
     buildingType = 'CIVIC SUB-LEVEL TRANSIT';
-    guardFaction = 'Rust Market Watch';
+    guardFaction = 'Rust Market Guild';
+  } else if (ownerFaction === 'syndicate') {
+    buildingName = `${dName} Syndicate Tower`;
+    buildingType = 'NEO-SYNDICATE MEGABLOCK';
+    guardFaction = 'Neo-Syndicate';
   } else if (b.id === 'sewers') {
     buildingName = `${dName} Conduit Station`;
     buildingType = 'SUB-SURFACE DATA FACILITY';
-    guardFaction = 'Conduit Security';
+    guardFaction = 'Rogue AI Proxy';
   } else if (b.id === 'foundry') {
     buildingName = `${dName} Foundry Tower`;
     buildingType = 'OMNICORP ARMORED HQ';
@@ -183,10 +220,11 @@ export function getBuildingProfile(district, biome) {
     buildingName,
     buildingType,
     guardFaction,
+    ownerFaction,
     goesDown,
     maxDepth,
     corpHQ: !!b.corpHQ,
-    color: b.corpHQ ? '#ff3b5c' : b.color || '#22d3ee',
+    color: b.corpHQ ? '#ff3b5c' : ownerFaction === 'syndicate' ? '#ff2a85' : b.color || '#22d3ee',
     layers,
   };
 }
@@ -199,10 +237,28 @@ export function createWorldMap() {
       const biomeId = LAYOUT_CODES[y][x];
       const biome = BIOMES[biomeId];
       const isFinalSpire = x === 6 && y === 2;
+      const [mapX, mapY] = ORGANIC_CITY_COORDS[y]?.[x] || [80 + x * 135, 70 + y * 110];
+      const ownerFaction = getDistrictFaction(x, y, biomeId);
+      const links = [];
+      if (x > 0) links.push({ wx: x - 1, wy: y });
+      if (x < WORLD_WIDTH - 1) links.push({ wx: x + 1, wy: y });
+      if (y > 0) links.push({ wx: x, wy: y - 1 });
+      if (y < WORLD_HEIGHT - 1) links.push({ wx: x, wy: y + 1 });
+      // Add organic diagonal expressway links for a natural city road network!
+      if ((x === 1 && y === 1) || (x === 3 && y === 2) || (x === 4 && y === 1)) {
+        if (x + 1 < WORLD_WIDTH && y + 1 < WORLD_HEIGHT) links.push({ wx: x + 1, wy: y + 1, express: true });
+      }
+      if ((x === 2 && y === 2) || (x === 5 && y === 2)) {
+        if (x + 1 < WORLD_WIDTH && y - 1 >= 0) links.push({ wx: x + 1, wy: y - 1, express: true });
+      }
       row.push({
         wx: x,
         wy: y,
+        mapX,
+        mapY,
+        links,
         biomeId,
+        ownerFaction,
         name: DISTRICT_NAMES[y][x],
         tier: isFinalSpire ? 5 : biome.tier,
         visited: biomeId === 'hub',

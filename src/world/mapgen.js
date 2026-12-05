@@ -42,8 +42,11 @@ export function instantiateNpc(npcDef, currentHour = 9) {
     targetY: sched.y,
     activity: sched.activity,
     openForBusiness: !!sched.open,
-    hp: 999,
-    maxHp: 999,
+    nonCombatant: npcDef.role === 'ripperdoc',
+    hp: npcDef.role === 'ripperdoc' ? 120 : 140,
+    maxHp: npcDef.role === 'ripperdoc' ? 120 : 140,
+    baseAV: npcDef.role === 'ripperdoc' ? 3 : 4,
+    baseDV: 7,
     energy: 0,
     quickness: 85,
     desc: `${npcDef.title} (${npcDef.openHoursText})`,
@@ -128,9 +131,88 @@ function buildRealStorefront({ bx, by, bw, bh, doorSide = 'south', setTile }) {
   }
 }
 
-function createEntranceGuard({ x, y, wx, wy, biome, district, building, rng, slotIndex = 0 }) {
+// Procedural Faction NPC Generators (unique randomized NPCs per megabuilding belonging to its controlling faction!)
+const FACTION_NPC_POOLS = {
+  free_runners: {
+    firstNames: ['Jax', 'Mika', 'Rico', 'Tessa', 'Kade', 'Yuki', 'Dante', 'Sora', 'Bram', 'Nola'],
+    callsigns: ['Wire', 'Spark', 'Rust', 'Bolt', 'Patch', 'Drift', 'Relay', 'Kilo', 'Flux', 'Grime'],
+    guardTitles: ['Market Watch Officer', 'Free-Runner Sentry', 'Plaza Peacekeeper'],
+    ambientRoles: [
+      { title: 'Data-Courier', activity: 'Checking transit manifests', bark: 'Keep your iron cool in Rust territory, choom.' },
+      { title: 'Street Tinker', activity: 'Soldering salvaged servo-coils', bark: 'Need cooling mesh? Heat melts chrome fast out here.' },
+      { title: 'Undercity Scout', activity: 'Scanning lift telemetry', bark: 'Word is the Ripperdocs lock down tight if shooting starts.' },
+    ],
+    color: '#34d399',
+    sprite: 'npc_guard_gang',
+    ambientSprite: 'npc_vendor',
+    enemyTpl: 'scav_gunner',
+  },
+  syndicate: {
+    firstNames: ['Kenji', 'Aoi', 'Ren', 'Hana', 'Takeshi', 'Suki', 'Ryo', 'Mei', 'Jiro', 'Kira'],
+    callsigns: ['Kuro', 'Kaze', 'Viper', 'Hoshi', 'Tora', 'Shiro', 'Oni', 'Kiri', 'Sable', 'Yami'],
+    guardTitles: ['Syndicate Oyabun Guard', 'Neon Ronin Doorman', 'Clan Enforcer'],
+    ambientRoles: [
+      { title: 'Syndicate Bookie', activity: 'Running holo-pit odds', bark: 'Respect the Clan and the tower lifts stay open for you.' },
+      { title: 'Chrome Ronin', activity: 'Honing a monomolecular edge', bark: 'Start blood in Syndicate halls and every blade answers.' },
+      { title: 'Clan Courier', activity: 'Encrypting syndicate ledgers', bark: 'Our fixers remember friends... and traitors.' },
+    ],
+    color: '#ff2a85',
+    sprite: 'npc_guard_gang',
+    ambientSprite: 'npc_fixer',
+    enemyTpl: 'street_ronin',
+  },
+  scavs: {
+    firstNames: ['Grit', 'Chopper', 'Ratz', 'Slag', 'Vexx', 'Knuckle', 'Skiv', 'Maggot', 'Brick', 'Rivet'],
+    callsigns: ['Saw', 'Jaw', 'Scrap', 'Hook', 'Rust', 'Fang', 'Rip', 'Cinder', 'Nail', 'Grind'],
+    guardTitles: ['Scav Block Bruiser', 'Chop-Shop Bouncer', 'Scrap-Gate Thug'],
+    ambientRoles: [
+      { title: 'Chrome Stripper', activity: 'Sorting bloody cyber-parts', bark: 'Nice implants... hope you plan on keepin\' \'em.' },
+      { title: 'Scav Lookout', activity: 'Puffing synth-smoke by the lobby', bark: 'Touch one of ours and the whole block jumps you.' },
+      { title: 'Junk Peddler', activity: 'Prying copper out of a drone', bark: 'You neutral with the Scavs? Go on up then.' },
+    ],
+    color: '#fb7185',
+    sprite: 'npc_guard_gang',
+    ambientSprite: 'npc_vendor',
+    enemyTpl: 'scav_breacher',
+  },
+  rogue_ai: {
+    firstNames: ['Node', 'Proxy', 'Daemon', 'Shell', 'Cipher', 'Pulse', 'Echo', 'Vector', 'Null', 'Trace'],
+    callsigns: ['0x4A', '7-Beta', 'K9', 'V0ID', '33-X', 'M4', 'HEX', '99', 'SYN', 'ACK'],
+    guardTitles: ['Sub-Deck Proxy Sentry', 'Conduit Firewall Unit', 'Autonomous Gate-Shell'],
+    ambientRoles: [
+      { title: 'Conduit Drone-Tech', activity: 'Debugging submerged relays', bark: 'SIGNAL VERIFIED. AVOID HOSTILE PACKETS.' },
+      { title: 'Net-Link Proxy', activity: 'Syncing with the Abyssal Core', bark: 'COMBAT DETECTED = IMMEDIATE COUNTER-INTRUSION.' },
+      { title: 'Cryo-Pump Monitor', activity: 'Balancing coolant pressure', bark: 'THERMAL VARIANCE LOGGED. PROCEED PEACEFULLY.' },
+    ],
+    color: '#a3e635',
+    sprite: 'npc_guard_gang',
+    ambientSprite: 'npc_fixer',
+    enemyTpl: 'net_witch',
+  },
+  omnicorp: {
+    firstNames: ['Officer Vance', 'Sgt. Krell', 'Agent Mercer', 'Lt. Thorne', 'Spec. Hale', 'Cmdr. Novak', 'Warden Cross', 'Ensign Vale', 'Capt. Rook', 'Agent Solis'],
+    callsigns: ['Aegis-1', 'Titan-4', 'Citadel-7', 'Vector-2', 'Spear-9', 'Bastion-3', 'Apex-6', 'Iron-5', 'Vanguard-8', 'Sigma-0'],
+    guardTitles: ['OmniCorp Gate-Officer', 'Armored Perimeter Trooper', 'Citadel Security Detail'],
+    ambientRoles: [
+      { title: 'Corporate Auditor', activity: 'Reviewing compliance biometrics', bark: 'Authorized OmniCorp affiliates may access all floors.' },
+      { title: 'Mil-Spec Technician', activity: 'Calibrating ceramic armor plates', bark: 'Discharge a weapon here and Security terminates on sight.' },
+      { title: 'Exec Liaison', activity: 'Dictating Spire directives', bark: 'OmniCorp remembers who respects corporate property.' },
+    ],
+    color: '#33bbff',
+    sprite: 'npc_guard_corp',
+    ambientSprite: 'npc_vendor',
+    enemyTpl: 'corp_enforcer',
+  },
+};
+
+function createEntranceGuard({ x, y, clearedX = null, clearedY = null, wx, wy, biome, district, building, rng, slotIndex = 0 }) {
+  const ownerFaction = building.ownerFaction || district?.ownerFaction || (biome.corpHQ ? 'omnicorp' : biome.id === 'hub' ? 'free_runners' : 'scavs');
+  const pool = FACTION_NPC_POOLS[ownerFaction] || FACTION_NPC_POOLS.scavs;
   const prof = getGuardProfile(biome.id);
-  const name = prof.names[(slotIndex + wx * 3 + wy * 5) % prof.names.length];
+  const first = rng.pick(pool.firstNames);
+  const tag = rng.pick(pool.callsigns);
+  const name = ownerFaction === 'omnicorp' || ownerFaction === 'rogue_ai' ? `${first} [${tag}]` : `${first} "${tag}"`;
+  const title = rng.pick(pool.guardTitles);
   const tier = district?.tier || biome.tier || 1;
   const bribeCost = prof.bribeBase + Math.max(0, tier - 1) * 10;
   return {
@@ -141,22 +223,25 @@ function createEntranceGuard({ x, y, wx, wy, biome, district, building, rng, slo
     buildingName: building.buildingName,
     buildingType: building.buildingType,
     name,
-    title: prof.title,
-    factionLabel: prof.factionLabel,
+    title,
+    factionLabel: building.guardFaction || prof.factionLabel,
     role: 'guard',
-    faction: biome.corpHQ ? 'omnicorp' : biome.id === 'hub' ? 'free_runners' : 'scavs',
-    sprite: prof.sprite,
-    color: prof.color,
+    faction: ownerFaction,
+    combatTemplate: pool.enemyTpl,
+    sprite: pool.sprite || prof.sprite,
+    color: pool.color || prof.color,
     specialty: `${building.buildingName} Entrance Security`,
     openHoursText: '24/7 Watch Duty',
     isNpc: true,
-    isAlly: true,
+    isAlly: false,
     x,
     y,
     fx: x + 0.5,
     fy: y + 0.5,
     homeX: x,
     homeY: y,
+    clearedX: clearedX ?? (slotIndex === 0 ? x - 2 : x + 2),
+    clearedY: clearedY ?? y,
     targetX: x,
     targetY: y,
     activity: `Guarding ${building.buildingName} Entrance`,
@@ -168,12 +253,59 @@ function createEntranceGuard({ x, y, wx, wy, biome, district, building, rng, slo
     speechTimer: 0,
     bribeCost,
     intimidateReq: 15 + tier,
-    bluffReq: 15 + tier,
-    hp: 999,
-    maxHp: 999,
+    hp: 55 + tier * 20,
+    maxHp: 55 + tier * 20,
+    baseAV: 3 + tier * 2,
+    baseDV: 8,
     energy: 0,
     quickness: 95,
-    desc: `${name} — ${prof.title} guarding ${building.buildingName}. Press [E] or click to talk; stay back or they'll tell you to bugger off.`,
+    desc: `${name} — ${title} (${building.guardFaction}) stationed at ${building.buildingName}.`,
+  };
+}
+
+function createFactionAmbientNpc({ x, y, wx, wy, district, building, rng, slotIndex = 0 }) {
+  const ownerFaction = building.ownerFaction || district?.ownerFaction || 'scavs';
+  const pool = FACTION_NPC_POOLS[ownerFaction] || FACTION_NPC_POOLS.scavs;
+  const roleInfo = rng.pick(pool.ambientRoles);
+  const first = rng.pick(pool.firstNames);
+  const tag = rng.pick(pool.callsigns);
+  const name = ownerFaction === 'omnicorp' || ownerFaction === 'rogue_ai' ? `${first} (${tag})` : `${first} "${tag}"`;
+  const tier = district?.tier || 1;
+  return {
+    uid: `npc_faction_${wx}_${wy}_${slotIndex}`,
+    npcId: `faction_ambient_${ownerFaction}`,
+    isFactionNpc: true,
+    name,
+    title: `${building.guardFaction} ${roleInfo.title}`,
+    role: 'ambient',
+    faction: ownerFaction,
+    combatTemplate: pool.enemyTpl,
+    sprite: pool.ambientSprite || 'npc_vendor',
+    color: pool.color,
+    specialty: `${building.guardFaction} Local Personnel`,
+    openHoursText: 'On Duty',
+    isNpc: true,
+    isAlly: false,
+    x,
+    y,
+    fx: x + 0.5,
+    fy: y + 0.5,
+    homeX: x,
+    homeY: y,
+    targetX: x,
+    targetY: y,
+    activity: roleInfo.activity,
+    openForBusiness: true,
+    ambientBark: roleInfo.bark,
+    speechText: '',
+    speechTimer: 0,
+    hp: 40 + tier * 15,
+    maxHp: 40 + tier * 15,
+    baseAV: 2 + tier,
+    baseDV: 7,
+    energy: 0,
+    quickness: 90,
+    desc: `${name} — ${building.guardFaction} ${roleInfo.title} stationed around ${building.buildingName}.`,
   };
 }
 
@@ -196,8 +328,8 @@ function buildMainStreetBuilding({ wx, wy, district, biome, building, setTile, p
       } else if (isTop || isLeft || isRight) {
         setTile(x, y, TILES.BUILDING_WALL);
       } else if (isBot) {
-        // Street-facing building facade: armored glass lobby windows + wide central entrance!
-        if (x >= 26 && x <= 28) setTile(x, y, TILES.DOOR_OPEN);
+        // Street-facing building facade: armored glass lobby windows + 2-tile central entrance guarded directly by Security!
+        if (x === 26 || x === 27) setTile(x, y, TILES.DOOR_OPEN);
         else if (x === 23 || x === 24 || x === 30 || x === 31) setTile(x, y, TILES.GLASS_WALL);
         else setTile(x, y, TILES.BUILDING_WALL);
       } else {
@@ -234,12 +366,24 @@ function buildMainStreetBuilding({ wx, wy, district, biome, building, setTile, p
   props.push({ x: 27, y: 13, label: headerTag, color: building.color });
   props.push({ x: 27, y: 5, label: `ELEVATOR CAB [E]`, color: '#22d3ee' });
 
-  // Station 2 interactive Entrance Guards flanking the front doors outside on the street!
-  npcs.push(createEntranceGuard({ x: 25, y: 15, wx, wy, biome, district, building, rng, slotIndex: 0 }));
-  npcs.push(createEntranceGuard({ x: 29, y: 15, wx, wy, biome, district, building, rng, slotIndex: 1 }));
+  // Station 2 randomized Faction Entrance Guards directly in front of the megabuilding door
+  npcs.push(createEntranceGuard({ x: 26, y: 15, clearedX: 24, clearedY: 15, wx, wy, biome, district, building, rng, slotIndex: 0 }));
+  npcs.push(createEntranceGuard({ x: 27, y: 15, clearedX: 29, clearedY: 15, wx, wy, biome, district, building, rng, slotIndex: 1 }));
+
+  // Plus 2 randomized ambient faction personnel hanging around the megabuilding plaza/lobby!
+  const ambientSpots = [
+    { x: 22, y: 16 },
+    { x: 32, y: 16 },
+    { x: 25, y: 12 },
+    { x: 30, y: 10 },
+  ];
+  const s0 = rng.pick(ambientSpots.slice(0, 2));
+  const s1 = rng.pick(ambientSpots.slice(2, 4));
+  npcs.push(createFactionAmbientNpc({ x: s0.x, y: s0.y, wx, wy, district, building, rng, slotIndex: 0 }));
+  npcs.push(createFactionAmbientNpc({ x: s1.x, y: s1.y, wx, wy, district, building, rng, slotIndex: 1 }));
 
   return {
-    bounds: { x: bx, y: by, w: bw, h: bh, doorY: by + bh - 1 },
+    bounds: { x: bx, y: by, w: bw, h: bh, doorY: by + bh - 1, doorXMin: 26, doorXMax: 27 },
     cab,
   };
 }
@@ -296,6 +440,7 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
   const explored = new Uint8Array(width * height);
   const visible = new Uint8Array(width * height);
   const fireTurns = new Uint8Array(width * height);
+  const gore = [];
   const items = [];
   const enemies = [];
   const npcs = [];
@@ -321,17 +466,17 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
 
   // Crafted Civic Layer 1: Rust Market Street Boulevard (1,1,1)
   if (biome.id === 'hub' && depth === 1) {
-    return buildRustMarketStreet({ width, height, tiles, explored, visible, fireTurns, items, enemies, npcs, props, elevators, building, district, biome, wx, wy, depth, setTile, getTile, rng });
+    return buildRustMarketStreet({ width, height, tiles, explored, visible, fireTurns, gore, items, enemies, npcs, props, elevators, building, district, biome, wx, wy, depth, setTile, getTile, rng });
   }
 
   // Crafted Civic Layer 2: Rust Undercity Night-Market (1,1,2)
   if (biome.id === 'hub' && depth === 2) {
-    return buildUndercityMarket({ width, height, tiles, explored, visible, fireTurns, items, enemies, npcs, props, elevators, building, district, biome, wx, wy, depth, setTile });
+    return buildUndercityMarket({ width, height, tiles, explored, visible, fireTurns, gore, items, enemies, npcs, props, elevators, building, district, biome, wx, wy, depth, setTile });
   }
 
   // EVERY District's Floor 1 (depth === 1) is a Living Street Floor with Real Buildings, Guards & Elevators!
   if (depth === 1) {
-    return buildDistrictStreetFloor({ width, height, tiles, explored, visible, fireTurns, items, enemies, npcs, props, elevators, building, district, biome, wx, wy, depth, setTile, getTile, rng });
+    return buildDistrictStreetFloor({ width, height, tiles, explored, visible, fireTurns, gore, items, enemies, npcs, props, elevators, building, district, biome, wx, wy, depth, setTile, getTile, rng });
   }
 
   // === MULTI-LAYER ARCHITECTURAL BUILDING FLOOR GENERATOR (FL-02, FL-03, FL-04 / B1..B3) ===
@@ -636,9 +781,7 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
       color: '#22d3ee',
     });
   } else {
-    // Top Layer Penthouse / Abyssal Vault Cache!
-    setTile(48, 17, TILES.CHEST);
-    setTile(48, 19, TILES.CHEST);
+    // Top Layer Penthouse / Abyssal Vault Cache (scarce prized stash!)
     setTile(50, 18, TILES.CHEST);
     setTile(49, 15, TILES.SECURITY_DESK);
     props.push({
@@ -649,7 +792,7 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
     });
   }
 
-  // Hackable Security Terminals & Loot Crates in suites
+  // Hackable Security Terminals & Scarce Loot Crates in suites
   const termRooms = rng.shuffle(suiteRooms.slice()).slice(0, 3);
   for (const r of termRooms) {
     const tx = r.x + 1;
@@ -657,16 +800,22 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
     if (isOpenFloor(getTile(tx, ty))) setTile(tx, ty, TILES.TERMINAL);
   }
 
-  const chestRooms = rng.shuffle(suiteRooms.slice()).slice(0, rng.int(2, 4));
+  const chestRooms = rng.chance(0.55) ? rng.shuffle(suiteRooms.slice()).slice(0, 1) : [];
   for (const r of chestRooms) {
     const cx = Math.max(r.x + 1, r.x + r.w - 2);
     const cy = Math.max(r.y + 1, r.y + r.h - 2);
     if (isOpenFloor(getTile(cx, cy))) setTile(cx, cy, TILES.CHEST);
   }
 
-  // 7. POPULATE TOWER LAYER WITH GANGOON / CORP SQUADS!
+  // 7. POPULATE TOWER LAYER WITH FACTION-OWNED SQUADS!
+  const ownerFaction = building.ownerFaction || district?.ownerFaction || 'scavs';
   const effectiveTier = Math.min(5, district.tier + (depth - 1));
-  const enemyPool = biome.enemies.length ? biome.enemies : ['scav_punk'];
+  const enemyPool =
+    ownerFaction === 'syndicate'
+      ? ['street_ronin', 'gang_enforcer', 'syndicate_assassin', 'street_ronin', 'gang_enforcer']
+      : biome.enemies.length
+      ? biome.enemies
+      : ['scav_punk'];
 
   const trySpawnEnemy = (ex, ey, forceTplId = null) => {
     if (!isOpenFloor(getTile(ex, ey)) || isInsideSafeOutpost(ex, ey)) return false;
@@ -686,7 +835,7 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
       trySpawnEnemy(ex, ey);
     }
 
-    if (rng.chance(0.45)) {
+    if (rng.chance(0.1)) {
       const ix = rng.int(r.x + 1, Math.max(r.x + 1, r.x + r.w - 2));
       const iy = rng.int(r.y + 1, Math.max(r.y + 1, r.y + r.h - 2));
       if (isOpenFloor(getTile(ix, iy))) {
@@ -727,12 +876,25 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
     enemies.push(instantiateEnemy(district.bossId, bx, by, depth, rng));
   }
 
+  const outpostRipperDoors =
+    safeZoneBox && sectorNpcDefs.some((nd) => nd.role === 'ripperdoc')
+      ? [
+          { x: 11, y: safeZoneBox.y + safeZoneBox.h - 1 },
+          { x: 12, y: safeZoneBox.y + safeZoneBox.h - 1 },
+          { x: safeZoneBox.x + safeZoneBox.w - 1, y: 8 },
+          { x: safeZoneBox.x + safeZoneBox.w - 1, y: 9 },
+        ]
+      : [];
+
   return {
     key: sectorKey(wx, wy, depth),
     wx,
     wy,
     depth,
     biomeId: biome.id,
+    controllingFaction: ownerFaction,
+    ripperClinicDoors: outpostRipperDoors,
+    clinicLocked: false,
     building,
     elevators,
     name: `${district.name} — ${getLayerName(biome.id, depth)}`,
@@ -744,6 +906,7 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
     explored,
     visible,
     fireTurns,
+    gore,
     items,
     enemies,
     npcs,
@@ -754,7 +917,7 @@ export function generateSector({ wx, wy, depth, district, seed, currentHour = 9 
 }
 
 // === DISTRICT STREET FLOOR (FLOOR 1 OF EVERY MAP — REAL BUILDINGS, ENTRANCE GUARDS & LOBBY ELEVATORS!) ===
-function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fireTurns, items, enemies, npcs, props, elevators, building, district, biome, wx, wy, depth, setTile, getTile, rng }) {
+function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fireTurns, gore, items, enemies, npcs, props, elevators, building, district, biome, wx, wy, depth, setTile, getTile, rng }) {
   tiles.fill(TILES.WALL);
 
   // Outer neon street perimeter
@@ -824,11 +987,14 @@ function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fir
       targetY: 9,
       activity: 'Running Street Surgical Chair',
       openForBusiness: true,
-      hp: 999,
-      maxHp: 999,
+      nonCombatant: true,
+      hp: 120,
+      maxHp: 120,
+      baseAV: 3,
+      baseDV: 6,
       energy: 0,
       quickness: 85,
-      desc: `${dName} — Street Ripperdoc in ${district.name}.`,
+      desc: `${dName} — Venerated Street Ripperdoc in ${district.name}. Locks their office during combat.`,
     });
   }
 
@@ -995,6 +1161,9 @@ function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fir
     wy,
     depth,
     biomeId: biome.id,
+    controllingFaction: building.ownerFaction || district?.ownerFaction || 'scavs',
+    ripperClinicDoors: [{ x: 11, y: 13 }, { x: 12, y: 13 }],
+    clinicLocked: false,
     building,
     buildingBounds: mainBldg.bounds,
     elevators,
@@ -1007,6 +1176,7 @@ function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fir
     explored,
     visible,
     fireTurns,
+    gore,
     items,
     enemies,
     npcs,
@@ -1017,7 +1187,7 @@ function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fir
 }
 
 // === RUST MARKET BOULEVARD (1,1 — LAYER 1 STREET LEVEL) ===
-function buildRustMarketStreet({ width, height, tiles, explored, visible, fireTurns, items, enemies, npcs, props, elevators, building, district, biome, wx, wy, depth, setTile, getTile, rng }) {
+function buildRustMarketStreet({ width, height, tiles, explored, visible, fireTurns, gore, items, enemies, npcs, props, elevators, building, district, biome, wx, wy, depth, setTile, getTile, rng }) {
   tiles.fill(TILES.WALL);
 
   // Outer perimeter neon walls
@@ -1096,6 +1266,9 @@ function buildRustMarketStreet({ width, height, tiles, explored, visible, fireTu
     wy,
     depth,
     biomeId: biome.id,
+    controllingFaction: 'free_runners',
+    ripperClinicDoors: [{ x: 11, y: 14 }, { x: 12, y: 14 }],
+    clinicLocked: false,
     building,
     buildingBounds: mainBldg.bounds,
     elevators,
@@ -1108,6 +1281,7 @@ function buildRustMarketStreet({ width, height, tiles, explored, visible, fireTu
     explored,
     visible,
     fireTurns,
+    gore,
     items,
     enemies,
     npcs,
@@ -1118,7 +1292,7 @@ function buildRustMarketStreet({ width, height, tiles, explored, visible, fireTu
 }
 
 // === RUST UNDERCITY NIGHT-MARKET (1,1 — B1 BENEATH RUST MARKET!) ===
-function buildUndercityMarket({ width, height, tiles, explored, visible, fireTurns, items, enemies, npcs, props, elevators, building, district, biome, wx, wy, depth, setTile }) {
+function buildUndercityMarket({ width, height, tiles, explored, visible, fireTurns, gore, items, enemies, npcs, props, elevators, building, district, biome, wx, wy, depth, setTile }) {
   tiles.fill(TILES.BUILDING_WALL);
 
   // Carve subterranean neon-lit market cavern
@@ -1206,6 +1380,9 @@ function buildUndercityMarket({ width, height, tiles, explored, visible, fireTur
     wy,
     depth,
     biomeId: biome.id,
+    controllingFaction: 'free_runners',
+    ripperClinicDoors: [{ x: 20, y: 14 }, { x: 20, y: 15 }],
+    clinicLocked: false,
     building,
     elevators,
     name: `${district.name} — ${getLayerName(biome.id, depth)}`,
@@ -1217,6 +1394,7 @@ function buildUndercityMarket({ width, height, tiles, explored, visible, fireTur
     explored,
     visible,
     fireTurns,
+    gore,
     items,
     enemies,
     npcs,

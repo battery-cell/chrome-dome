@@ -55,11 +55,11 @@ export function getStandingLabel(rep) {
 export function areFactionsHostile(f1, f2, playerReps) {
   if (f1 === f2) return false;
   if (f1 === 'player') {
-    if (f2 === 'free_runners') return false;
+    if (f2 === 'free_runners') return (playerReps[f2] ?? 300) < 0;
     return (playerReps[f2] ?? -250) < 0;
   }
   if (f2 === 'player') {
-    if (f1 === 'free_runners') return false;
+    if (f1 === 'free_runners') return (playerReps[f1] ?? 300) < 0;
     return (playerReps[f1] ?? -250) < 0;
   }
   // Inter-faction rivalries

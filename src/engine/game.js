@@ -4,7 +4,17 @@ import { RNG, clamp, distChebyshev, distEuclid } from './rng.js';
 import { computeFOV, bresenhamLine, hasLineOfSight } from './fov.js';
 import { findPath, findAutoExploreStep } from './pathfinding.js';
 import { resolveAttack, statMod } from './combat.js';
-import { CYBERNETICS, CYBERNETIC_LIST, createCyberneticItem } from '../data/cybernetics.js';
+import {
+  CYBERNETICS,
+  CYBERNETIC_LIST,
+  CYBER_SLOT_COUNTS,
+  TOTAL_CYBER_SLOTS,
+  createEmptyCybernetics,
+  normalizeCybernetics,
+  getInstalledCyberIds,
+  parseCyberSlotRef,
+  createCyberneticItem,
+} from '../data/cybernetics.js';
 import {
   MELEE_TEMPLATES,
   RANGED_TEMPLATES,
@@ -20,7 +30,7 @@ import {
 } from '../data/items.js';
 import { ALLY_DRONES } from '../data/enemies.js';
 import { FACTIONS, areFactionsHostile } from '../data/factions.js';
-import { ARCHETYPES, PERKS, SKILLS } from '../data/classes.js';
+import { ARCHETYPES, PERKS, SKILLS, getTraitById, resolveTraitIds } from '../data/classes.js';
 import { BIOMES, WORLD_WIDTH, WORLD_HEIGHT, createWorldMap, generateContracts, generateRepeatableContract, getBuildingProfile, getLayerName } from '../data/world.js';
 import { NPC_DEFINITIONS, getNpcById, getNpcScheduleEntry, formatCityTime, getGuardProfile } from '../data/npcs.js';
 import { TILES, getTileInfo } from '../world/tiles.js';
@@ -54,6 +64,8 @@ export class Game {
     this.buildingBribed = {}; // "wx,wy" -> true when entrance guard bribed (disables FL-02 lasers)
     this.gameOver = false;
     this.victory = false;
+    this.deathCause = null;
+    this.deathDetail = null;
     this.log = [];
     this.events = []; // Consumed by renderer/audio
     this.afterimages = []; // For Sandevistan & Dash trail visuals
@@ -71,7 +83,8 @@ export class Game {
       if (f.id !== 'player') this.factions[f.id] = f.initialRep ?? -200;
     }
 
-    this.player = this.createPlayer(options.archetypeId || 'samurai', options.perkId || 'chrome_junkie', options.name || 'V-RUNNER');
+    const initialTraits = options.traitIds ?? options.perkIds ?? (options.perkId ? [options.perkId] : ['chrome_affinity', 'scavenger_eye']);
+    this.player = this.createPlayer(options.archetypeId || 'samurai', initialTraits, options.name || 'V-RUNNER');
     this.contracts = generateContracts(this.rng, 1);
     this.vendorStocks = this.generateAllVendorStocks(1);
     this.shopStock = this.vendorStocks.kestrel_arms || this.generateShopStock(1);
@@ -87,26 +100,46 @@ export class Game {
     this.addLog(`Welcome to RUST MARKET BOULEVARD, ${this.player.name}. Walk through any N/S/E/W Street Gate to explore adjacent city blocks, ride lifts between layers, or bump/press [E] to talk to NPCs.`, 'info');
   }
 
-  createPlayer(archetypeId, perkId, name) {
+  createPlayer(archetypeId, traitInput, name) {
     const arch = ARCHETYPES.find((a) => a.id === archetypeId) || ARCHETYPES[0];
-    const perk = PERKS.find((p) => p.id === perkId) || PERKS[0];
+    const traitIds = resolveTraitIds(traitInput);
+    const traitDefs = traitIds.map((id) => getTraitById(id)).filter(Boolean);
 
     const stats = { ...arch.stats };
-    if (perk.effect.stats) {
-      for (const [k, v] of Object.entries(perk.effect.stats)) stats[k] += v;
-    }
-    if (perk.effect.rep) {
-      for (const [k, v] of Object.entries(perk.effect.rep)) {
-        this.factions[k] = (this.factions[k] || 0) + v;
+    let bonusEddies = 0;
+    let bonusAmmo = 0;
+    let bonusLicense = 0;
+    let bonusQuickness = 0;
+    let bonusMaxHeat = 0;
+    let bonusHeatCool = 0;
+    const startMods = [];
+
+    for (const tr of traitDefs) {
+      const eff = tr.effect || {};
+      if (eff.stats) {
+        for (const [k, v] of Object.entries(eff.stats)) stats[k] += v;
       }
+      if (eff.rep) {
+        for (const [k, v] of Object.entries(eff.rep)) {
+          this.factions[k] = (this.factions[k] || 0) + v;
+        }
+      }
+      if (eff.eddies) bonusEddies += eff.eddies;
+      if (eff.ammo) bonusAmmo += eff.ammo;
+      if (eff.license) bonusLicense += eff.license;
+      if (eff.quickness) bonusQuickness += eff.quickness;
+      if (eff.maxHeat) bonusMaxHeat += eff.maxHeat;
+      if (eff.heatCool) bonusHeatCool += eff.heatCool;
+      if (eff.startMod) startMods.push(eff.startMod);
     }
 
     const p = {
       name,
       archetypeId: arch.id,
       archetypeName: arch.name,
-      perkId: perk.id,
-      perkName: perk.name,
+      traits: traitIds,
+      perkId: traitIds[0] || null,
+      perkName: traitDefs.length ? traitDefs.map((t) => t.name).join(', ') : 'Baseline Human',
       x: 0,
       y: 0,
       fx: 0.5,
@@ -130,12 +163,12 @@ export class Game {
       skillPoints: 1,
       stats,
       skills: [...arch.startSkills],
-      eddies: 75 + (perk.effect.eddies || 0),
-      ammo: 32 + (perk.effect.ammo || 0),
-      licenseCap: arch.startLicense + (perk.effect.license || 0),
-      baseQuickness: 100 + (perk.effect.quickness || 0),
-      baseMaxHeat: 110 + (perk.effect.maxHeat || 0),
-      baseHeatCool: 12 + (perk.effect.heatCool || 0),
+      eddies: Math.max(0, 75 + bonusEddies),
+      ammo: Math.max(0, 32 + bonusAmmo),
+      licenseCap: arch.startLicense + bonusLicense,
+      baseQuickness: 100 + bonusQuickness,
+      baseMaxHeat: 100 + bonusMaxHeat,
+      baseHeatCool: Math.max(1, 2 + bonusHeatCool),
       energy: 1000,
       hp: 0,
       maxHp: 0,
@@ -159,17 +192,11 @@ export class Game {
         boots: null,
         cloak: null,
       },
-      cybernetics: {
-        head: null,
-        face: null,
-        torso: null,
-        back: null,
-        arms: null,
-        legs: null,
-      },
+      cybernetics: createEmptyCybernetics(),
       inventory: [],
       cooldowns: {}, // abilityId -> turns
-      statuses: {},  // bleed, burn, empStun, overheat, sandevistan, cloak, stim, ping
+      statuses: {},  // bleed, burn, empStun, overheat, torpor, sandevistan, cloak, stim, ping
+      headBlown: false,
       chronoAnchor: null,
       secondHeartUsedInSector: false,
       kills: 0,
@@ -182,10 +209,10 @@ export class Game {
     // Attach helper methods dynamically via Game helpers (we also put methods on player for combat.js compatibility)
     this.attachPlayerMethods(p);
 
-    // Install starting cybernetic
+    // Install starting cybernetic into slot 0 of its body part
     if (arch.startCybernetic && CYBERNETICS[arch.startCybernetic]) {
       const def = CYBERNETICS[arch.startCybernetic];
-      p.cybernetics[def.slot] = def.id;
+      p.cybernetics[def.slot][0] = def.id;
     }
 
     // Starting weapons & armor
@@ -214,9 +241,9 @@ export class Game {
       this.addItemToInventory(p, createConsumable(cid));
     }
 
-    // Starting Weapon Mod item if perk grants one
-    if (perk.effect.startMod) {
-      const mItem = createWeaponModItem(perk.effect.startMod);
+    // Starting Weapon Mod items granted by Traits
+    for (const modId of startMods) {
+      const mItem = createWeaponModItem(modId);
       if (mItem) this.addItemToInventory(p, mItem);
     }
 
@@ -239,28 +266,226 @@ export class Game {
   // === DERIVED PLAYER STATS ===
 
   getInstalledCyberDefs(p = this.player) {
-    return Object.values(p.cybernetics)
-      .filter(Boolean)
+    return getInstalledCyberIds(p.cybernetics)
       .map((id) => CYBERNETICS[id])
       .filter(Boolean);
   }
 
   hasCyber(id, p = this.player) {
-    return Object.values(p.cybernetics).includes(id);
+    return getInstalledCyberIds(p.cybernetics).includes(id);
+  }
+
+  hasAnyCyberdeck(p = this.player) {
+    return this.getInstalledCyberDefs(p).some((c) => c.id === 'cyberdeck' || c.passive?.isCyberdeck);
+  }
+
+  isNeutralOrAlliedWith(factionId) {
+    if (!factionId || factionId === 'player') return true;
+    const rep = this.factions?.[factionId] ?? (factionId === 'free_runners' ? 300 : -250);
+    return rep >= 0;
+  }
+
+  triggerRipperClinicLockdown(sec = this.currentSector) {
+    if (!sec || !Array.isArray(sec.ripperClinicDoors) || sec.ripperClinicDoors.length === 0) return;
+    // Only lock down if a living ripperdoc is actually in this sector
+    const ripper = (sec.npcs || []).find((n) => n.role === 'ripperdoc' && !n.dead && (n.hp ?? 1) > 0);
+    if (!ripper) return;
+    sec.clinicLockdownTimer = 8;
+    if (!sec.clinicLocked) {
+      sec.clinicLocked = true;
+      for (const door of sec.ripperClinicDoors) {
+        if (door.x >= 0 && door.x < sec.width && door.y >= 0 && door.y < sec.height) {
+          sec.tiles[door.y * sec.width + door.x] = TILES.DOOR_LOCKED;
+        }
+      }
+      ripper.speechText = 'Fighting outside! Clinic blast doors SEALED until it\'s over!';
+      ripper.speechTimer = 4.2;
+      this.addLog(`RIPPERDOC LOCKDOWN: ${ripper.name} sealed the clinic blast doors until the fighting stops!`, 'warn');
+      this.emit({ type: 'sound', name: 'door' });
+      this.updateFOV();
+    }
+  }
+
+  unlockRipperClinic(sec = this.currentSector) {
+    if (!sec || !sec.clinicLocked) return;
+    sec.clinicLocked = false;
+    sec.clinicLockdownTimer = 0;
+    for (const door of sec.ripperClinicDoors || []) {
+      if (door.x >= 0 && door.x < sec.width && door.y >= 0 && door.y < sec.height) {
+        if (sec.tiles[door.y * sec.width + door.x] === TILES.DOOR_LOCKED) {
+          sec.tiles[door.y * sec.width + door.x] = TILES.DOOR_OPEN;
+        }
+      }
+    }
+    const ripper = (sec.npcs || []).find((n) => n.role === 'ripperdoc' && !n.dead && (n.hp ?? 1) > 0);
+    if (ripper) {
+      ripper.speechText = 'Shooting\'s over? Alright, clinic doors open again.';
+      ripper.speechTimer = 3.2;
+    }
+    this.addLog('Combat cleared — Ripperdoc clinic blast doors unsealed!', 'heal');
+    this.emit({ type: 'sound', name: 'door' });
+    this.updateFOV();
+  }
+
+  updateRipperClinicLockdown(sec = this.currentSector, dt = 1) {
+    if (!sec || !sec.clinicLocked) return;
+    const fightingActive = (sec.enemies || []).some((e) => e.hp > 0 && this.isHostileToPlayer(e) && e.alerted);
+    if (fightingActive) {
+      sec.clinicLockdownTimer = Math.max(sec.clinicLockdownTimer || 0, 4);
+      return;
+    }
+    sec.clinicLockdownTimer = Math.max(0, (sec.clinicLockdownTimer || 0) - dt);
+    if (sec.clinicLockdownTimer <= 0) {
+      this.unlockRipperClinic(sec);
+    }
+  }
+
+  provokeFaction(factionId, victim = null, isKill = false) {
+    if (!factionId || factionId === 'player') return;
+    const curRep = this.factions[factionId] ?? (factionId === 'free_runners' ? 300 : -250);
+    const wasPeaceful = curRep >= 0;
+    const drop = isKill ? 180 : 120;
+    const nextRep = wasPeaceful ? Math.min(-50, curRep - drop) : curRep - (isKill ? 35 : 15);
+    this.factions[factionId] = Math.max(-1000, nextRep);
+
+    const facName = FACTIONS[factionId]?.name || factionId.toUpperCase();
+    if (wasPeaceful) {
+      this.addLog(`FACTION PROVOKED! ${facName} turns HOSTILE (${this.factions[factionId]} Rep) — nearby members open fire!`, 'danger');
+      this.emit({ type: 'sound', name: 'guard_bark' });
+      this.emit({ type: 'shake', amount: 2.0 });
+    }
+
+    const sec = this.currentSector;
+    if (!sec) return;
+    const p = this.player;
+
+    // Alert every enemy of that faction in this sector immediately
+    for (const en of sec.enemies || []) {
+      if (en.hp > 0 && en.faction === factionId && !en.isAlly) {
+        en.alerted = true;
+        en.lastKnownTarget = { x: p.x, y: p.y };
+      }
+    }
+
+    // Convert armed non-ripperdoc NPCs of that faction in this sector into live combatants!
+    if (Array.isArray(sec.npcs)) {
+      for (let i = sec.npcs.length - 1; i >= 0; i--) {
+        const npc = sec.npcs[i];
+        if (!npc || npc.dead || npc.role === 'ripperdoc' || npc.nonCombatant) continue;
+        if (npc.faction !== factionId) continue;
+        // Convert this faction NPC into a live hostile enemy right where they stand!
+        const tplId = npc.combatTemplate || (factionId === 'omnicorp' ? 'corp_enforcer' : factionId === 'syndicate' ? 'street_ronin' : factionId === 'rogue_ai' ? 'net_witch' : 'scav_gunner');
+        const fighter = instantiateEnemy(tplId, npc.x, npc.y, Math.max(1, sec.depth || 1), this.rng);
+        fighter.name = npc.name;
+        fighter.faction = factionId;
+        fighter.color = npc.color || fighter.color;
+        fighter.fx = npc.fx ?? npc.x + 0.5;
+        fighter.fy = npc.fy ?? npc.y + 0.5;
+        fighter.hp = Math.min(fighter.maxHp, npc.hp > 0 ? npc.hp : fighter.maxHp);
+        fighter.alerted = true;
+        fighter.lastKnownTarget = { x: p.x, y: p.y };
+        sec.enemies.push(fighter);
+        sec.npcs.splice(i, 1);
+      }
+    }
+
+    // Fighting erupted — Ripperdocs immediately seal their clinics!
+    this.triggerRipperClinicLockdown(sec);
+  }
+
+  handleNpcDeath(npc, creditedToPlayer = false) {
+    if (!npc || npc.dead) return;
+    const sec = this.currentSector;
+    npc.dead = true;
+    npc.hp = 0;
+
+    this.spawnGoreSplatter(npc.x, npc.y, {
+      intensity: 'death',
+      isRobotic: false,
+      fx: npc.fx,
+      fy: npc.fy,
+    });
+    this.emit({ type: 'sound', name: 'gore', delay: 0.02 });
+    this.emit({ type: 'deathBurst', x: npc.x, y: npc.y, color: npc.color || '#ff3355', isRobotic: false });
+
+    if (sec?.npcs) {
+      sec.npcs = sec.npcs.filter((n) => n !== npc && n.uid !== npc.uid);
+    }
+
+    if (npc.role === 'ripperdoc') {
+      // Venerated by the whole Sprawl: killing a Ripperdoc costs -250 Rep with EVERY faction!
+      for (const fid of Object.keys(this.factions)) {
+        this.factions[fid] = Math.max(-1000, (this.factions[fid] || 0) - 250);
+      }
+      this.addLog(`SACRILEGE! You killed ${npc.name}, a venerated Ripperdoc — EVERY faction in the Sprawl turns against you (-250 Global Rep)!`, 'danger');
+      this.emit({ type: 'floatText', x: npc.x, y: npc.y, text: '-250 ALL FACTIONS!', color: '#ff1f44' });
+      this.emit({ type: 'shake', amount: 4.0 });
+      this.emit({ type: 'sound', name: 'overheat' });
+      if (sec) {
+        sec.items.push({ x: npc.x, y: npc.y, item: createConsumable('maxdoc') });
+      }
+      // Nearby factions in this sector also aggro immediately!
+      if (sec?.controllingFaction) {
+        this.provokeFaction(sec.controllingFaction, npc, true);
+      }
+      return;
+    }
+
+    if (creditedToPlayer && npc.faction) {
+      this.provokeFaction(npc.faction, npc, true);
+    }
+  }
+
+  getInstalledCyberCount(id, p = this.player) {
+    return getInstalledCyberIds(p.cybernetics).filter((cid) => cid === id).length;
+  }
+
+  getCyberSlotsUsed(p = this.player) {
+    return getInstalledCyberIds(p.cybernetics).length;
+  }
+
+  getCyberSlotsTotal() {
+    return TOTAL_CYBER_SLOTS;
   }
 
   hasSkill(id, p = this.player) {
     return p.skills.includes(id);
   }
 
-  getLicenseUsed(p = this.player) {
-    return this.getInstalledCyberDefs(p).reduce((sum, c) => sum + c.licenseCost, 0);
+  getPlayerTraits(p = this.player) {
+    if (!p) return [];
+    const ids = Array.isArray(p.traits) ? p.traits : p.perkId ? resolveTraitIds([p.perkId]) : [];
+    return ids.map((id) => getTraitById(id)).filter(Boolean);
   }
 
-  getLicenseCap(p = this.player) {
-    let cap = p.licenseCap;
-    if (this.hasSkill('chrome_tolerance', p)) cap += 2;
-    return cap;
+  hasTrait(id, p = this.player) {
+    if (!p) return false;
+    const ids = Array.isArray(p.traits) ? p.traits : p.perkId ? resolveTraitIds([p.perkId]) : [];
+    return ids.includes(id);
+  }
+
+  getPlayerHeatCoolRate(p = this.player, includeWater = true) {
+    if (!p) return 2;
+    let coolRate = p.baseHeatCool ?? 2;
+    if (this.hasSkill('thermal_sink', p)) coolRate += 3;
+    if (this.hasSkill('chrome_tolerance', p)) coolRate += 2;
+    for (const eq of Object.values(p.equipment || {})) {
+      if (eq?.heatCoolBonus) coolRate += eq.heatCoolBonus;
+    }
+    for (const cyb of this.getInstalledCyberDefs(p)) {
+      if (cyb.passive?.heatCool) coolRate += cyb.passive.heatCool;
+    }
+    const hs = this.getPlayerHeatState(p);
+    // Internal Coolant's Thermal Governor keeps full cooling even when Overheated!
+    const hasGovernor = this.hasCyber('internal_coolant', p);
+    if (!hasGovernor && coolRate > 0) {
+      coolRate = Math.max(0.5, Math.round(coolRate * hs.coolMult * 2) / 2);
+    }
+    const sec = this.currentSector;
+    if (includeWater && sec && sec.tiles[p.y * sec.width + p.x] === TILES.WATER) {
+      coolRate += 6;
+    }
+    return coolRate;
   }
 
   getPlayerStat(statKey, p = this.player) {
@@ -283,8 +508,115 @@ export class Game {
     for (const cyb of this.getInstalledCyberDefs(p)) {
       if (cyb.passive?.av) av += cyb.passive.av;
     }
+    for (const tr of this.getPlayerTraits(p)) {
+      if (tr.effect?.av) av += tr.effect.av;
+    }
     if (this.hasSkill('heavy_plating', p)) av += 2;
+    if ((p.statuses?.berserk || 0) > 0) av += 4;
+    if ((p.statuses?.ballisticLock || 0) > 0) av += 6;
     return Math.max(0, av - (p.armorShredded || 0));
+  }
+
+  isPlayerOverheated(p = this.player) {
+    if (!p) return false;
+    return (p.statuses?.overheat || 0) > 0 || (p.maxHeat > 0 && p.heat >= p.maxHeat);
+  }
+
+  getPlayerHeatState(p = this.player) {
+    if (!p) {
+      return {
+        ratio: 0, tier: 'nominal', label: 'NOMINAL', color: '#38bdf8',
+        overheated: false, inTorpor: false, dvPenalty: 0, qnPenalty: 0,
+        hitPenalty: 0, pvBonus: 0, moveMult: 1, cdMult: 1, damageMult: 1, coolMult: 1,
+      };
+    }
+    const maxH = Math.max(1, p.maxHeat || 100);
+    const ratio = clamp((p.heat || 0) / maxH, 0, 1);
+    const overheated = (p.statuses?.overheat || 0) > 0 || ratio >= 1;
+    const inTorpor = (p.statuses?.torpor || 0) > 0;
+
+    let tier = 'nominal';
+    let label = 'NOMINAL';
+    let color = '#38bdf8';
+    let dvPenalty = 0;
+    let qnPenalty = 0;
+    let hitPenalty = 0;
+    let pvBonus = 0;
+    let moveMult = 1.0;
+    let cdMult = 1.0;
+    let damageMult = 1.0;
+    let coolMult = 1.0;
+
+    if (overheated) {
+      tier = 'overheat';
+      label = 'OVERHEAT!';
+      color = '#ff1f44';
+      dvPenalty = 4;
+      qnPenalty = 35;
+      hitPenalty = 2;
+      pvBonus = 0;
+      moveMult = 0.72;
+      cdMult = 1.4;
+      damageMult = 0.85;
+      coolMult = 0.5;
+    } else if (ratio >= 0.7) {
+      tier = 'critical';
+      label = 'CRITICAL';
+      color = '#ff4d2e';
+      dvPenalty = 3;
+      qnPenalty = 25;
+      hitPenalty = 2;
+      pvBonus = 1;
+      moveMult = 0.8;
+      cdMult = 1.28;
+      damageMult = 0.92;
+      coolMult = 0.85;
+    } else if (ratio >= 0.4) {
+      tier = 'warm';
+      label = 'WARM';
+      color = '#f5b82e';
+      dvPenalty = 1;
+      qnPenalty = 10;
+      hitPenalty = 0;
+      pvBonus = 1;
+      moveMult = 0.92;
+      cdMult = 1.12;
+      damageMult = 1.0;
+      coolMult = 1.0;
+    }
+
+    // Thermal Overclocking Qud trait: turn WARM / CRITICAL heat into lethal overclocked edge!
+    if (this.hasTrait('thermal_overclock', p) && (tier === 'warm' || tier === 'critical')) {
+      pvBonus += 2;
+      damageMult = 1.25;
+      moveMult = 1.0;
+    }
+
+    if (inTorpor) {
+      dvPenalty = Math.max(dvPenalty, 6);
+      qnPenalty = Math.max(qnPenalty, 55);
+      hitPenalty = Math.max(hitPenalty, 3);
+      moveMult = Math.min(moveMult, 0.55);
+      cdMult = Math.max(cdMult, 1.65);
+      damageMult = Math.min(damageMult, 0.75);
+    }
+
+    return {
+      ratio,
+      tier,
+      label,
+      color,
+      overheated,
+      inTorpor,
+      dvPenalty,
+      qnPenalty,
+      hitPenalty,
+      pvBonus,
+      moveMult,
+      cdMult,
+      damageMult,
+      coolMult,
+    };
   }
 
   getPlayerDV(p = this.player) {
@@ -295,15 +627,20 @@ export class Game {
     for (const cyb of this.getInstalledCyberDefs(p)) {
       if (cyb.passive?.dv) dv += cyb.passive.dv;
     }
+    for (const tr of this.getPlayerTraits(p)) {
+      if (tr.effect?.dv) dv += tr.effect.dv;
+    }
     if (this.hasSkill('reflex_dodge', p)) dv += 3;
-    if (p.statuses.sandevistan > 0) dv += 4;
+    if (p.statuses.sandevistan > 0 && !(p.statuses.torpor > 0)) dv += 4;
     if (p.statuses.cloak > 0) dv += 4;
-    if (p.statuses.empStun > 0 || p.statuses.overheat > 0) dv -= 4;
+    if (p.statuses.empStun > 0) dv -= 4;
+    dv -= this.getPlayerHeatState(p).dvPenalty;
     return Math.max(2, dv);
   }
 
   getPlayerQuickness(p = this.player) {
-    if (p.statuses.sandevistan > 0) return 260;
+    const hs = this.getPlayerHeatState(p);
+    if (p.statuses.sandevistan > 0 && !hs.inTorpor && !hs.overheated) return 260;
     let qn = p.baseQuickness;
     for (const cyb of this.getInstalledCyberDefs(p)) {
       if (cyb.passive?.quickness) qn += cyb.passive.quickness;
@@ -311,7 +648,7 @@ export class Game {
     if (this.hasSkill('chrome_tolerance', p)) qn += 12;
     if (p.statuses.stim > 0) qn += 45;
     if (this.hasCyber('biomonitor', p) && p.hp <= p.maxHp * 0.5) qn += 40;
-    if (p.statuses.overheat > 0) qn = Math.max(70, qn - 20);
+    qn = Math.max(45, qn - hs.qnPenalty);
     return qn;
   }
 
@@ -323,7 +660,11 @@ export class Game {
     for (const cyb of this.getInstalledCyberDefs(p)) {
       if (cyb.passive?.moveSpeed) ms += cyb.passive.moveSpeed;
     }
+    for (const tr of this.getPlayerTraits(p)) {
+      if (tr.effect?.moveSpeed) ms += tr.effect.moveSpeed;
+    }
     if (this.hasSkill('reflex_dodge', p)) ms += 10;
+    ms = Math.max(45, Math.round(ms * this.getPlayerHeatState(p).moveMult));
     return ms;
   }
 
@@ -332,7 +673,10 @@ export class Game {
     for (const cyb of this.getInstalledCyberDefs(p)) {
       if (cyb.passive?.fovBonus) r += cyb.passive.fovBonus;
     }
-    return r;
+    for (const tr of this.getPlayerTraits(p)) {
+      if (tr.effect?.fovBonus) r += tr.effect.fovBonus;
+    }
+    return Math.max(4, r);
   }
 
   getPlayerAbilities(p = this.player) {
@@ -362,15 +706,25 @@ export class Game {
       if (eq.hpBonus) maxHp += eq.hpBonus;
       if (eq.shieldBonus) maxShield += eq.shieldBonus;
       if (eq.ramBonus) maxRam += eq.ramBonus;
+      if (eq.maxHeatBonus) maxHeat += eq.maxHeatBonus;
     }
     for (const cyb of this.getInstalledCyberDefs(p)) {
+      if (cyb.passive?.maxHp) maxHp += cyb.passive.maxHp;
       if (cyb.passive?.maxShield) maxShield += cyb.passive.maxShield;
       if (cyb.passive?.maxRam) maxRam += cyb.passive.maxRam;
       if (cyb.passive?.maxHeat) maxHeat += cyb.passive.maxHeat;
     }
     if (this.hasSkill('heavy_plating', p)) maxHp += 24;
     if (this.hasSkill('net_breach', p)) maxRam += 8;
-    if (this.hasSkill('thermal_sink', p)) maxHeat += 35;
+    if (this.hasSkill('thermal_sink', p)) maxHeat += 25;
+    if (this.hasSkill('chrome_tolerance', p)) maxHeat += 20;
+    let maxHpMult = 1.0;
+    for (const tr of this.getPlayerTraits(p)) {
+      if (tr.effect?.maxHp) maxHp += tr.effect.maxHp;
+      if (tr.effect?.maxRam) maxRam += tr.effect.maxRam;
+      if (tr.effect?.maxHpMult) maxHpMult *= tr.effect.maxHpMult;
+    }
+    maxHp = Math.round(maxHp * maxHpMult);
 
     p.maxHp = Math.max(20, maxHp);
     p.maxShield = Math.max(0, maxShield);
@@ -662,6 +1016,14 @@ export class Game {
 
   talkToNpc(npcOrId) {
     const isObj = npcOrId && typeof npcOrId === 'object';
+    if (isObj && npcOrId.isFactionNpc) {
+      const bark = npcOrId.ambientBark || 'Keep moving, runner.';
+      npcOrId.speechText = bark;
+      npcOrId.speechTimer = 3.5;
+      this.addLog(`${npcOrId.name} (${npcOrId.title}): "${bark}"`, 'info');
+      this.emit({ type: 'sound', name: 'scan' });
+      return true;
+    }
     if (isObj && npcOrId.isGuard) {
       this.activeGuardUid = npcOrId.uid;
       this.activeNpcId = npcOrId.npcId || `guard_${npcOrId.guardBiome || 'slums'}`;
@@ -695,12 +1057,40 @@ export class Game {
     return sec?.npcs?.find((n) => n.uid === this.activeGuardUid && n.isGuard) || null;
   }
 
+  isBuildingEntranceBlocked(sec = this.currentSector) {
+    if (!sec || sec.depth !== 1 || !sec.buildingBounds || !sec.npcs) return false;
+    if (sec.controllingFaction && sec.controllingFaction !== 'free_runners' && this.isNeutralOrAlliedWith(sec.controllingFaction)) {
+      return false;
+    }
+    return sec.npcs.some((n) => n.isGuard && !n.cleared);
+  }
+
+  isTileBlockedByBuildingGuard(tx, ty, sec = this.currentSector) {
+    if (!this.isBuildingEntranceBlocked(sec)) return false;
+    const b = sec.buildingBounds;
+    if (!b) return false;
+    // Block the front doorway tiles AND the entire building interior while uncleared guards hold the entrance!
+    return tx >= b.x && tx < b.x + b.w && ty >= b.y && ty < b.y + b.h;
+  }
+
   markBuildingGuardsCleared(sec = this.currentSector) {
     if (!sec?.npcs) return;
     for (const n of sec.npcs) {
       if (n.isGuard) {
+        const prevX = n.x;
+        const prevY = n.y;
         n.cleared = true;
         n.warningLevel = 0;
+        const destX = Number.isFinite(n.clearedX) ? n.clearedX : (n.homeX <= 26 ? n.homeX - 2 : n.homeX + 2);
+        const destY = Number.isFinite(n.clearedY) ? n.clearedY : n.homeY;
+        n.x = destX;
+        n.y = destY;
+        n.targetX = destX;
+        n.targetY = destY;
+        n.activity = `Standing aside at ${n.buildingName} Entrance`;
+        if (prevX !== destX || prevY !== destY) {
+          this.emit({ type: 'slide', actorId: n.uid, fromX: prevX, fromY: prevY, toX: destX, toY: destY, duration: 0.22 });
+        }
       }
     }
   }
@@ -765,7 +1155,7 @@ export class Game {
     const prof = getGuardProfile(guard.guardBiome);
     const req = guard.bluffReq || 16;
     const intel = this.getPlayerStat('INT');
-    const success = intel >= req || this.hasCyber('cyberdeck');
+    const success = intel >= req || this.hasAnyCyberdeck();
     if (success) {
       this.markBuildingGuardsCleared(sec);
       guard.speechText = 'Pass verified. Head to the lift.';
@@ -803,6 +1193,14 @@ export class Game {
       const gfy = Number.isFinite(guard.fy) ? guard.fy : guard.y + 0.5;
       const dist = Math.hypot(pfx - gfx, pfy - gfy);
       const prof = getGuardProfile(guard.guardBiome);
+
+      if (!guard.cleared && this.isNeutralOrAlliedWith(guard.faction)) {
+        this.markBuildingGuardsCleared(sec);
+        guard.speechText = `Standing recognized (${guard.factionLabel || 'Faction'}). Full building access granted.`;
+        guard.speechTimer = 3.2;
+        guard.barkCooldown = 8.0;
+        continue;
+      }
 
       if (guard.cleared) {
         if (dist <= 2.1 && (guard.barkCooldown || 0) <= 0) {
@@ -876,10 +1274,13 @@ export class Game {
     const maxUnlocked = this.getMaxUnlockedFloor(this.currentWx, this.currentWy);
     const activeCab = cab || this.getElevatorAt(this.player.x, this.player.y, sec);
     const isAscentLift = activeCab?.role === 'ascent';
+    const ownerFaction = sec.controllingFaction || building.ownerFaction || district?.ownerFaction;
+    const factionAccess = !!ownerFaction && this.isNeutralOrAlliedWith(ownerFaction);
 
     return building.layers.map((layer) => {
       const isCurrent = layer.depth === this.currentDepth;
       const unlocked =
+        factionAccess ||
         layer.depth <= maxUnlocked ||
         (isAscentLift && layer.depth === this.currentDepth + 1);
       const secVisited = !!this.sectors[sectorKey(this.currentWx, this.currentWy, layer.depth)];
@@ -889,9 +1290,10 @@ export class Game {
         ...layer,
         isCurrent,
         unlocked,
+        factionAccess,
         visited: secVisited,
         cleared: !!cleared,
-        reason: unlocked ? '' : `Reach via Floor ${layer.depth - 1} Express Lift to unlock`,
+        reason: unlocked ? '' : `Reach via Floor ${layer.depth - 1} Express Lift (or gain Neutral standing with ${building.guardFaction}) to unlock`,
       };
     });
   }
@@ -998,7 +1400,7 @@ export class Game {
       }
       // Cool player cyberware slightly while waiting inside the elevator!
       if (this.player.heat > 0) {
-        this.player.heat = Math.max(0, this.player.heat - dt * 12);
+        this.player.heat = Math.max(0, this.player.heat - dt * 4);
       }
 
       if (ev.timer >= ev.phaseDuration) {
@@ -1063,9 +1465,10 @@ export class Game {
     p.statuses.bleed = 0;
     p.statuses.burn = 0;
     p.statuses.overheat = 0;
+    p.statuses.torpor = 0;
     this.cityMinutes += 20;
     this.syncSectorNpcsToSchedule(this.currentSector, false);
-    this.addLog(`Ate Chef Riku's Cryo-Chili Synth-Ramen (-${cost}€$): Full HP, Shield, RAM & 0 Heat!`, 'heal');
+    this.addLog(`Ate Chef Riku's Cryo-Chili Synth-Ramen (-${cost}€$): Full HP, Shield, RAM, 0 Heat & Torpor cleared!`, 'heal');
     this.emit({ type: 'sound', name: 'heal' });
     return true;
   }
@@ -1130,6 +1533,7 @@ export class Game {
   isWalkable(x, y, sec = this.currentSector, ignoreActors = false) {
     if (x < 0 || x >= sec.width || y < 0 || y >= sec.height) return false;
     if (sec === this.currentSector && this.isElevatorDoorClosed(x, y)) return false;
+    if (this.isTileBlockedByBuildingGuard(x, y, sec)) return false;
     const t = sec.tiles[y * sec.width + x];
     if (!getTileInfo(t).walkable) return false;
     if (!ignoreActors) {
@@ -1186,9 +1590,10 @@ export class Game {
     this.updateFOV();
   }
 
-  onPlayerTurnEnd() {
+  onPlayerTurnEnd(options = {}) {
     const p = this.player;
     const sec = this.currentSector;
+    const fromRealtime = !!options.fromRealtime;
 
     // Tick player cooldowns
     for (const k of Object.keys(p.cooldowns)) {
@@ -1201,8 +1606,11 @@ export class Game {
         p.statuses[k]--;
         if (p.statuses[k] === 0) {
           if (k === 'sandevistan') this.addLog('Sandevistan overclock disengaged.', 'info');
+          if (k === 'berserk') this.addLog('Berserk Overdrive subsided.', 'info');
+          if (k === 'ballisticLock') this.addLog('Dermal Ballistic Lock disengaged.', 'info');
           if (k === 'cloak') this.addLog('Optical cloak faded.', 'info');
-          if (k === 'overheat') this.addLog('Thermal throttling cleared.', 'info');
+          if (k === 'overheat') this.addLog('Thermal lockout cleared — heat sinks venting.', 'info');
+          if (k === 'torpor') this.addLog('Neural TORPOR subsided — motor servos back online.', 'heal');
         }
       }
     }
@@ -1216,32 +1624,83 @@ export class Game {
       }
     }
 
-    // Passive Heat cooling
-    let coolRate = p.baseHeatCool;
-    if (this.hasSkill('thermal_sink')) coolRate += 8;
-    for (const eq of Object.values(p.equipment)) {
-      if (eq?.heatCoolBonus) coolRate += eq.heatCoolBonus;
-    }
-    if (p.heat > 0) p.heat = Math.max(0, p.heat - coolRate);
+    // Turn-based sustained cyberware heat & cooling (real-time applies smooth per-second dt in updateRealtime!)
+    if (!fromRealtime) {
+      if (p.statuses.sandevistan > 0) {
+        this.addPlayerHeat(20);
+        if (this.gameOver) return;
+      }
+      if (p.statuses.berserk > 0) {
+        this.addPlayerHeat(16);
+        if (this.gameOver) return;
+      }
+      if (p.statuses.cloak > 0) {
+        this.addPlayerHeat(10);
+        if (this.gameOver) return;
+      }
+      if (!sec.safe && this.hasCyber('biomonitor') && p.hp <= p.maxHp * 0.5) {
+        this.addPlayerHeat(6);
+        if (this.gameOver) return;
+      }
 
-    // Passive RAM regen
-    let ramRegen = 2;
-    for (const cyb of this.getInstalledCyberDefs(p)) {
-      if (cyb.passive?.ramRegen) ramRegen += cyb.passive.ramRegen;
+      const inWater = sec.tiles[p.y * sec.width + p.x] === TILES.WATER;
+      const coolRate = this.getPlayerHeatCoolRate(p, true);
+      if (p.heat > 0) {
+        const prevHeat = p.heat;
+        p.heat = Math.max(0, p.heat - coolRate);
+        if (inWater && prevHeat >= 25) {
+          this.emit({ type: 'impactBurst', x: p.x, y: p.y, count: 8, color: '#cbd5e1', speed: 2.2 });
+          if (prevHeat >= p.maxHeat * 0.6) {
+            this.emit({ type: 'floatText', x: p.x, y: p.y, text: 'STEAM COOL!', color: '#38bdf8' });
+          }
+        }
+      }
     }
-    if (this.hasSkill('net_breach')) ramRegen += 2;
-    p.ram = Math.min(p.maxRam, p.ram + ramRegen);
 
-    // Shield recharge
-    if (p.maxShield > 0) {
+    const hs = this.getPlayerHeatState(p);
+    const hasCoolantLoop = this.hasCyber('internal_coolant', p);
+
+    // Passive RAM regen (HALTED during Torpor!)
+    if (!hs.inTorpor) {
+      let ramRegen = 2;
+      for (const cyb of this.getInstalledCyberDefs(p)) {
+        if (cyb.passive?.ramRegen) ramRegen += cyb.passive.ramRegen;
+      }
+      for (const tr of this.getPlayerTraits(p)) {
+        if (tr.effect?.ramRegen) ramRegen += tr.effect.ramRegen;
+      }
+      if (this.hasSkill('net_breach')) ramRegen += 2;
+      if (hs.tier === 'warm' || hs.tier === 'critical') ramRegen = Math.max(1, ramRegen - 1);
+      p.ram = Math.min(p.maxRam, p.ram + ramRegen);
+    }
+
+    // Shield recharge (HALTED during Torpor / Overheat!)
+    if (p.maxShield > 0 && !hs.inTorpor && !hs.overheated) {
       if (p.shieldDelay > 0) p.shieldDelay--;
       else if (p.shield < p.maxShield) {
         p.shield = Math.min(p.maxShield, p.shield + 6);
       }
     }
 
+    // High-impact Heat Thermal Strain DoT (Internal Coolant Loop blocks Critical burn & cuts Meltdown by 75%!)
+    if (hs.overheated && !sec.safe) {
+      const rawBurn = Math.max(4, Math.round(p.maxHp * 0.06));
+      let burnDmg = rawBurn;
+      if (hasCoolantLoop) burnDmg = Math.max(1, Math.round(burnDmg * 0.25));
+      else if (this.hasCyber('plasma_vent')) burnDmg = Math.max(2, Math.round(burnDmg * 0.5));
+      this.emit({ type: 'floatText', x: p.x, y: p.y, text: `MELTDOWN -${burnDmg}`, color: '#ff3b5c' });
+      this.emit({ type: 'impactBurst', x: p.x, y: p.y, count: 8, color: '#fb923c', speed: 2.4 });
+      this.applyDirectDamage(p, burnDmg, 'neural', 'Cyberware Thermal Meltdown');
+      if (this.gameOver) return;
+    } else if (hs.tier === 'critical' && !sec.safe && !hasCoolantLoop) {
+      const critBurn = this.hasCyber('plasma_vent') ? 1 : 3;
+      this.applyDirectDamage(p, critBurn, 'thermal', 'Critical Chrome Heat');
+      if (this.gameOver) return;
+    }
+
     // Status DoTs on player
     if (p.statuses.bleed > 0) {
+      this.spawnGoreSplatter(p.x, p.y, { intensity: 'drip', isRobotic: false, fx: p.fx, fy: p.fy });
       this.applyDirectDamage(p, 3, 'monomolecular', 'Bleeding');
     }
     if (p.statuses.burn > 0 && !this.hasCyber('plasma_vent')) {
@@ -1251,6 +1710,9 @@ export class Game {
     // Tile hazard under player
     this.applyTileHazard(p, sec);
 
+    // Update Ripperdoc clinic lockdown state (auto-reopens once fighting ends!)
+    this.updateRipperClinicLockdown(sec, 1);
+
     // Fade Sandevistan afterimages
     this.afterimages = this.afterimages
       .map((a) => ({ ...a, alpha: a.alpha - 0.16 }))
@@ -1258,14 +1720,53 @@ export class Game {
   }
 
   addPlayerHeat(amount) {
-    if (!amount) return;
+    if (!amount || this.gameOver) return;
     const p = this.player;
+    const prevTier = this.getPlayerHeatState(p).tier;
+    const wasOverheated = this.isPlayerOverheated(p);
     p.heat += amount;
+
     if (p.heat >= p.maxHeat) {
       p.heat = p.maxHeat;
-      p.statuses.overheat = 3;
-      this.addLog('WARNING: Cybernetics OVERHEATED! Thermal throttling (-35 QN, -4 DV) for 3 turns!', 'danger');
-      this.emit({ type: 'floatText', x: p.x, y: p.y, text: 'OVERHEAT!', color: '#ff5500' });
+      p.statuses.overheat = Math.max(p.statuses.overheat || 0, 5);
+      p.statuses.torpor = Math.max(p.statuses.torpor || 0, 5);
+
+      // Overheating violently crashes Sandevistan time-dilation!
+      if ((p.statuses.sandevistan || 0) > 0) {
+        p.statuses.sandevistan = 0;
+        this.addLog('OVERHEAT CRASHED SANDEVISTAN! Spinal overclock forcibly terminated!', 'danger');
+      }
+
+      if (!wasOverheated) {
+        const rawShock = Math.max(6, Math.round(p.maxHp * 0.08));
+        const shockDmg = this.hasCyber('plasma_vent') ? Math.max(3, Math.round(rawShock * 0.5)) : rawShock;
+        this.addLog(
+          `OVERHEAT! TORPOR INFLICTED (5t: -55 QN, -45% Speed, -6 DV, No Dash/RAM)! Using Cyberware now has a 25% CHANCE TO BLOW YOUR HEAD UP! (-${shockDmg} thermal shock)`,
+          'danger'
+        );
+        this.emit({ type: 'floatText', x: p.x, y: p.y, text: 'OVERHEAT! TORPOR!', color: '#ff1f44' });
+        this.emit({ type: 'shockwave', x: p.x, y: p.y, radius: 1.5, color: '#ff4d2e' });
+        this.emit({ type: 'impactBurst', x: p.x, y: p.y, count: 16, color: '#fb923c', speed: 3.4 });
+        this.emit({ type: 'shake', amount: 3.4 });
+        this.emit({ type: 'sound', name: 'overheat' });
+        this.emit({ type: 'sound', name: 'torpor', delay: 0.12 });
+        this.applyDirectDamage(p, shockDmg, 'neural', 'Cyberware Overheat Shock');
+      } else {
+        this.emit({ type: 'floatText', x: p.x, y: p.y, text: 'STILL OVERHEATED!', color: '#ff1f44' });
+        this.emit({ type: 'impactBurst', x: p.x, y: p.y, count: 8, color: '#ff4d2e', speed: 2.6 });
+      }
+      return;
+    }
+
+    const nextTier = this.getPlayerHeatState(p).tier;
+    if (nextTier !== prevTier) {
+      if (nextTier === 'critical') {
+        this.addLog('THERMAL CRITICAL (70%+ Heat)! -25 QN, -3 DV, -2 Acc, burning HP/turn — cool down before OVERHEAT!', 'danger');
+        this.emit({ type: 'floatText', x: p.x, y: p.y, text: 'HEAT CRITICAL!', color: '#ff4d2e' });
+        this.emit({ type: 'sound', name: 'overheat' });
+      } else if (nextTier === 'warm' && prevTier === 'nominal') {
+        this.addLog('Chrome running WARM (40%+ Heat): +1 PV overclock edge, -10 QN, -1 DV.', 'warn');
+      }
     }
   }
 
@@ -1351,6 +1852,11 @@ export class Game {
     }
 
     // Bump-interact with doors, street stations, terminals, chests, explosive barrels!
+    if (tile === TILES.DOOR_LOCKED) {
+      this.addLog('Ripperdoc clinic blast door is SEALED until the fighting outside is done!', 'warn');
+      this.emit({ type: 'sound', name: 'guard_bark' });
+      return false;
+    }
     if (tile === TILES.DOOR_CLOSED) {
       sec.tiles[ny * sec.width + nx] = TILES.DOOR_OPEN;
       this.addLog('Bulkhead door slides open.', 'info');
@@ -1382,6 +1888,14 @@ export class Game {
     }
     if (info.explosive || (info.destructible && tile === TILES.CRATE)) {
       return this.attackTile(nx, ny, this.getPrimaryMeleeWeapon());
+    }
+
+    // Tower entrance guards standing in front of the door block entry until threatened or bribed!
+    if (this.isTileBlockedByBuildingGuard(nx, ny, sec)) {
+      const guard = sec.npcs?.find((n) => n.isGuard && !n.cleared);
+      this.addLog('Entrance blocked by Security! Threaten or Bribe the guards to enter.', 'warn');
+      if (guard) return this.talkToNpc(guard);
+      return false;
     }
 
     if (!info.walkable) {
@@ -1469,6 +1983,7 @@ export class Game {
     p.statuses.bleed = 0;
     p.statuses.burn = 0;
     p.statuses.overheat = 0;
+    p.statuses.torpor = 0;
     for (let i = 0; i < 6; i++) {
       for (const k of Object.keys(p.cooldowns)) {
         if (p.cooldowns[k] > 0) p.cooldowns[k]--;
@@ -1525,7 +2040,7 @@ export class Game {
     }
 
     // Check adjacent interactive tiles (or range 6 for terminals with Cyberdeck!)
-    const termRange = this.hasCyber('cyberdeck') ? 6 : 1;
+    const termRange = this.hasAnyCyberdeck() ? 6 : 1;
     for (let dy = -termRange; dy <= termRange; dy++) {
       for (let dx = -termRange; dx <= termRange; dx++) {
         const tx = p.x + dx;
@@ -1680,6 +2195,16 @@ export class Game {
       const lvlBonus = Math.floor((p.level - 1) / 3);
       return { ...base, id: 'mantis_blades', color: CYBERNETICS.mantis_blades.color, pv: base.pv + lvlBonus, pvCap: base.pvCap + lvlBonus };
     }
+    if (this.hasCyber('gorilla_arms')) {
+      const base = CYBERNETICS.gorilla_arms.passive.naturalWeapon;
+      const lvlBonus = Math.floor((p.level - 1) / 3);
+      return { ...base, id: 'gorilla_arms', color: CYBERNETICS.gorilla_arms.color, pv: base.pv + lvlBonus, pvCap: base.pvCap + lvlBonus };
+    }
+    if (this.hasCyber('monowire_whip')) {
+      const base = CYBERNETICS.monowire_whip.passive.naturalWeapon;
+      const lvlBonus = Math.floor((p.level - 1) / 3);
+      return { ...base, id: 'monowire_whip', color: CYBERNETICS.monowire_whip.color, pv: base.pv + lvlBonus, pvCap: base.pvCap + lvlBonus };
+    }
     if (this.hasPistolEquipped(p)) {
       const lvlBonus = Math.floor((p.level - 1) / 2);
       return {
@@ -1731,8 +2256,13 @@ export class Game {
     const isAmbush = p.statuses.cloak > 0;
     if (isAmbush) p.statuses.cloak = 0;
 
-    let bonusPV = (options.bonusPV || 0);
-    let bonusHit = 0;
+    const hs = this.getPlayerHeatState(p);
+    let cybAcc = 0;
+    for (const cyb of this.getInstalledCyberDefs(p)) {
+      if (cyb.passive?.accBonus) cybAcc += cyb.passive.accBonus;
+    }
+    let bonusPV = (options.bonusPV || 0) + hs.pvBonus;
+    let bonusHit = cybAcc - hs.hitPenalty;
     let bonusCrit = 0;
     if (this.hasSkill('blade_mastery')) {
       bonusHit += 2;
@@ -1740,6 +2270,7 @@ export class Game {
       bonusCrit += 10;
     }
     if (p.statuses.sandevistan > 0) bonusPV += 2;
+    if (p.statuses.berserk > 0) bonusPV += 2;
     if (p.statuses.stim > 0) bonusPV += 2;
     if (this.hasCyber('biomonitor') && p.hp <= p.maxHp * 0.5) bonusPV += 3;
     if (isAmbush) {
@@ -1914,10 +2445,23 @@ export class Game {
     const isAmbush = p.statuses.cloak > 0;
     if (isAmbush) p.statuses.cloak = 0;
 
-    let bonusHit = this.hasSkill('deadeye') ? 2 : 0;
-    let bonusPV = (this.hasSkill('deadeye') ? 1 : 0) + (p.statuses.stim > 0 ? 2 : 0) + (isAmbush ? 6 : 0);
+    const hs = this.getPlayerHeatState(p);
+    let traitRangedAcc = 0;
+    for (const tr of this.getPlayerTraits(p)) {
+      if (tr.effect?.rangedAcc) traitRangedAcc += tr.effect.rangedAcc;
+    }
+    for (const cyb of this.getInstalledCyberDefs(p)) {
+      if (cyb.passive?.accBonus) traitRangedAcc += cyb.passive.accBonus;
+    }
+    let bonusHit = (this.hasSkill('deadeye') ? 2 : 0) + traitRangedAcc - hs.hitPenalty;
+    let bonusPV = (this.hasSkill('deadeye') ? 1 : 0) + (p.statuses.stim > 0 ? 2 : 0) + (isAmbush ? 6 : 0) + hs.pvBonus;
     let bonusCrit = (this.hasSkill('deadeye') ? 15 : 0) + (this.hasCyber('smart_optics') ? 20 : 0);
     const ignoreDV = smartCurve ? 0.5 : 0;
+
+    if (!sec.safe && !options.freeAction) {
+      const wHeat = this.getWeaponHeatCost(w);
+      if (wHeat > 0) this.addPlayerHeat(wHeat);
+    }
 
     const shotSound = this.getRangedSoundName(w);
     this.emit({ type: 'sound', name: shotSound });
@@ -2115,7 +2659,58 @@ export class Game {
 
     // Apply damage through shield -> HP (ONLY credit player/allies so random NPC faction clashes never grant free XP!)
     const creditedToPlayer = isPlayerAtk || !!attacker?.isAlly;
-    const dealt = this.applyDirectDamage(defender, res.damage, res.damageType, `${prefix}${attacker.name}`, creditedToPlayer);
+    let finalDmg = res.damage;
+    if (isPlayerAtk) {
+      const hs = this.getPlayerHeatState(this.player);
+      if (hs.damageMult !== 1) finalDmg = Math.max(1, Math.round(finalDmg * hs.damageMult));
+      if ((this.player.statuses?.berserk || 0) > 0 && weapon?.kind !== 'ranged') {
+        finalDmg = Math.max(1, Math.round(finalDmg * 1.5));
+      }
+    }
+    const dirX = defender.x - attacker.x;
+    const dirY = defender.y - attacker.y;
+    defender._lastHitDirX = dirX;
+    defender._lastHitDirY = dirY;
+    defender._lastHitHeavy = !!(res.crit || res.penetrations >= 2 || weapon?.fireMode === 'cone' || weapon?.fireMode === 'pierce' || res.damageType === 'monomolecular');
+
+    const sectorBefore = this.currentSector;
+    const prevHp = defender.hp;
+    const dealt = this.applyDirectDamage(defender, finalDmg, res.damageType, `${prefix}${attacker.name}`, creditedToPlayer);
+    if (this.currentSector !== sectorBefore) return;
+    const hpLost = Math.max(0, prevHp - Math.max(0, defender.hp));
+
+    // Berserk Overdrive melee kill lifesteal (10% Max HP)
+    if (isPlayerAtk && weapon?.kind !== 'ranged' && defender.hp <= 0 && (this.player.statuses?.berserk || 0) > 0) {
+      const bHeal = Math.max(5, Math.round(this.player.maxHp * 0.1));
+      this.player.hp = Math.min(this.player.maxHp, this.player.hp + bHeal);
+      this.emit({ type: 'floatText', x: this.player.x, y: this.player.y, text: `BERSERK +${bHeal}`, color: '#ef4444' });
+    }
+
+    // Per-hit Cyberware Heat Draw: Mantis Blades (+5), Gorilla Knuckles (+6), Monowire (+4), Spider-Rig Extra-Arm (+5)!
+    if (isPlayerAtk && dealt > 0) {
+      const isMantisStrike = !!(weapon?.isMantis || weapon?.heatOnHit || weapon?.name?.toLowerCase().includes('mantis'));
+      if (isMantisStrike) {
+        this.addPlayerHeat(weapon?.heatOnHit || 5);
+      } else if (prefix.includes('[Extra-Arm]')) {
+        this.addPlayerHeat(5);
+      }
+    }
+
+    // Directional gore splatter whenever flesh/chassis is punctured (shield-only blocks don't bleed!)
+    if (hpLost > 0 && defender.hp > 0) {
+      const heavyHit = defender._lastHitHeavy || hpLost >= Math.max(10, (defender.maxHp || 30) * 0.25);
+      this.spawnGoreSplatter(defender.x, defender.y, {
+        intensity: heavyHit ? 'heavy' : 'light',
+        dirX,
+        dirY,
+        isRobotic: !!defender.isRobotic,
+        fx: defender.fx,
+        fy: defender.fy,
+      });
+      if (heavyHit && !defender.isRobotic) {
+        this.emit({ type: 'sound', name: 'gore', delay: soundDelay + 0.02 });
+      }
+    }
     this.emit({
       type: 'hitFlash',
       actorId: isPlayerDef ? 'player' : defender.uid,
@@ -2160,9 +2755,13 @@ export class Game {
         defender.statuses.burn = Math.max(defender.statuses.burn || 0, 4);
       }
       if (res.empStunChance && (defender.isRobotic || defender.hasCyberware) && this.rng.chance(res.empStunChance)) {
-        defender.statuses.empStun = Math.max(defender.statuses.empStun || 0, 2);
-        this.addLog(`${defender.name} is EMP-STUNNED!`, 'info');
-        this.emit({ type: 'floatText', x: defender.x, y: defender.y, text: 'EMP STUN!', color: '#33bbff' });
+        if (defender === this.player && this.hasTrait('emp_insulated', defender)) {
+          this.emit({ type: 'floatText', x: defender.x, y: defender.y, text: 'FARADAY BLOCK!', color: '#38bdf8' });
+        } else {
+          defender.statuses.empStun = Math.max(defender.statuses.empStun || 0, 2);
+          this.addLog(`${defender.name} is EMP-STUNNED!`, 'info');
+          this.emit({ type: 'floatText', x: defender.x, y: defender.y, text: 'EMP STUN!', color: '#33bbff' });
+        }
       }
       // Conductive water electric arc!
       if (res.damageType === 'electric') {
@@ -2175,11 +2774,38 @@ export class Game {
   }
 
   applyDirectDamage(target, amount, damageType = 'kinetic', sourceLabel = '', fromPlayer = false) {
-    if (!target || target.isNpc || amount <= 0) return 0;
-    if (fromPlayer && target !== this.player && !target.isAlly) {
+    if (!target || target.dead || amount <= 0) return 0;
+    if (fromPlayer && target !== this.player && (!target.isAlly || target.isNpc)) {
       target.lastDamagedByPlayer = true;
+      // Provoke neutral/allied factions immediately when the player attacks them!
+      if (target.role === 'ripperdoc') {
+        target.speechText = 'ARE YOU INSANE?! I\'M A RIPPERDOC — CLINIC LOCKDOWN!';
+        target.speechTimer = 4.0;
+        this.addLog(`${target.name} cries out — Ripperdocs don't fight back, but clinic blast doors slam shut!`, 'danger');
+        this.triggerRipperClinicLockdown(this.currentSector);
+      } else if (target.faction && !this.isHostileToPlayer(target)) {
+        this.provokeFaction(target.faction, target, false);
+      } else if (this.currentSector?.ripperClinicDoors?.length) {
+        this.triggerRipperClinicLockdown(this.currentSector);
+      }
     }
     let remaining = amount;
+
+    // Electric trait modifiers for player (Faraday Bone-Lacing vs Unshielded Bus defect!)
+    if (target === this.player && damageType === 'electric') {
+      if (this.hasTrait('emp_insulated', target)) {
+        remaining = Math.max(1, Math.round(remaining * 0.5));
+      } else if (this.hasTrait('emp_vulnerability', target)) {
+        remaining = Math.max(1, Math.round(remaining * 1.5));
+        if (this.rng.chance(0.35)) {
+          target.statuses.empStun = Math.max(target.statuses.empStun || 0, 2);
+          this.addLog('UNSHIELDED BUS SHORT! Electric surge spikes +15 Heat & EMP-stuns you (2t)!', 'danger');
+          this.emit({ type: 'floatText', x: target.x, y: target.y, text: 'BUS SHORT! +15H', color: '#38bdf8' });
+          this.addPlayerHeat(15);
+          if (this.gameOver) return remaining;
+        }
+      }
+    }
 
     // Neural attacks bypass shields; EMP shreds shields faster!
     if (target.shield > 0 && damageType !== 'neural') {
@@ -2189,9 +2815,10 @@ export class Game {
       target.shieldDelay = 4;
       remaining = Math.max(0, remaining - Math.round(shieldAbsorb / shieldMult));
 
-      // Reactive Shield Capacitor Charge for player!
+      // Reactive Shield Capacitor Charge + Thermal Draw (+4 Heat per absorbed hit) for player!
       if (target === this.player && this.hasCyber('reactive_shield')) {
         target.capacitorCharge = Math.min(40, (target.capacitorCharge || 0) + Math.round(shieldAbsorb * 0.8));
+        if (shieldAbsorb > 0) this.addPlayerHeat(4);
       }
     }
 
@@ -2202,15 +2829,277 @@ export class Game {
       }
     }
 
+    // Neural-Tether Feedback: ANY damage dealt to player's allied drone is transmitted back as Heat!
+    if (
+      target !== this.player &&
+      target.isAlly &&
+      (target.isPlayerDrone || target.templateId === 'gun_drone' || target.templateId === 'emp_beetle')
+    ) {
+      const feedbackHeat = Math.max(1, Math.round(amount));
+      this.addLog(`${target.name} took ${feedbackHeat} dmg — NEURAL FEEDBACK +${feedbackHeat} Heat!`, 'warn');
+      this.emit({ type: 'floatText', x: this.player.x, y: this.player.y, text: `DRONE +${feedbackHeat}H`, color: '#fb923c' });
+      this.addPlayerHeat(feedbackHeat);
+    }
+
     // Check lethal damage
     if (target.hp <= 0) {
       if (target === this.player) {
         this.handlePlayerLethal(sourceLabel);
+      } else if (target.isNpc) {
+        this.handleNpcDeath(target, !!fromPlayer || !!target.lastDamagedByPlayer);
       } else {
         this.handleEnemyDeath(target, !!fromPlayer || !!target.lastDamagedByPlayer);
       }
     }
     return amount;
+  }
+
+  getWeaponHeatCost(w) {
+    if (!w) return 0;
+    // Standard firearms generate 0 Heat — Heat comes from Cyberware (e.g. Smart-Link Optics +4/shot)!
+    if (w.kind === 'ranged' && this.hasCyber('smart_optics')) return 4;
+    return 0;
+  }
+
+  spawnGoreSplatter(tx, ty, options = {}) {
+    const sec = this.currentSector;
+    if (!sec) return;
+    if (!Array.isArray(sec.gore)) sec.gore = [];
+
+    const {
+      intensity = 'light',
+      dirX = 0,
+      dirY = 0,
+      isRobotic = false,
+      fx = null,
+      fy = null,
+    } = options;
+
+    const cx = Number.isFinite(fx) ? fx : tx + 0.5;
+    const cy = Number.isFinite(fy) ? fy : ty + 0.5;
+    const hasDir = Math.hypot(dirX, dirY) > 0.01;
+    const baseAngle = hasDir ? Math.atan2(dirY, dirX) : this.rng.float(0, Math.PI * 2);
+
+    const bloodPalette = ['#5c0714', '#7f0a1b', '#9f1229', '#b91c1c', '#dc143c'];
+    const oilPalette = ['#090f1d', '#111827', '#1e293b', '#0e7490'];
+    const palette = isRobotic ? oilPalette : bloodPalette;
+
+    const pushDecal = (d) => {
+      const gx = Math.floor(d.x);
+      const gy = Math.floor(d.y);
+      if (gx < 0 || gx >= sec.width || gy < 0 || gy >= sec.height) return;
+      sec.gore.push(d);
+    };
+
+    if (intensity === 'drip') {
+      pushDecal({
+        kind: isRobotic ? 'oil' : 'droplet',
+        x: cx + this.rng.float(-0.26, 0.26),
+        y: cy + this.rng.float(-0.26, 0.26),
+        r: this.rng.float(0.07, 0.13),
+        color: this.rng.pick(palette),
+        alpha: this.rng.float(0.7, 0.9),
+      });
+    } else if (intensity === 'light') {
+      const drops = this.rng.int(3, 5);
+      for (let i = 0; i < drops; i++) {
+        const ang = hasDir ? baseAngle + this.rng.float(-0.85, 0.85) : this.rng.float(0, Math.PI * 2);
+        const dist = this.rng.float(0.12, 0.72);
+        pushDecal({
+          kind: isRobotic ? 'oil' : 'droplet',
+          x: cx + Math.cos(ang) * dist,
+          y: cy + Math.sin(ang) * dist,
+          r: this.rng.float(0.06, 0.15),
+          color: this.rng.pick(palette),
+          alpha: this.rng.float(0.68, 0.92),
+        });
+      }
+      if (hasDir) {
+        pushDecal({
+          kind: isRobotic ? 'oil' : 'streak',
+          x: cx + Math.cos(baseAngle) * 0.22,
+          y: cy + Math.sin(baseAngle) * 0.22,
+          angle: baseAngle + this.rng.float(-0.25, 0.25),
+          len: this.rng.float(0.32, 0.65),
+          r: this.rng.float(0.05, 0.1),
+          color: this.rng.pick(palette),
+          alpha: 0.82,
+        });
+      }
+    } else if (intensity === 'heavy') {
+      const drops = this.rng.int(6, 10);
+      for (let i = 0; i < drops; i++) {
+        const ang = hasDir ? baseAngle + this.rng.float(-0.75, 0.75) : this.rng.float(0, Math.PI * 2);
+        const dist = this.rng.float(0.12, 1.05);
+        pushDecal({
+          kind: isRobotic ? 'oil' : 'droplet',
+          x: cx + Math.cos(ang) * dist,
+          y: cy + Math.sin(ang) * dist,
+          r: this.rng.float(0.08, 0.2),
+          color: this.rng.pick(palette),
+          alpha: this.rng.float(0.75, 0.96),
+        });
+      }
+      for (let s = 0; s < 2; s++) {
+        const ang = baseAngle + this.rng.float(-0.45, 0.45);
+        pushDecal({
+          kind: isRobotic ? 'oil' : 'streak',
+          x: cx + Math.cos(ang) * 0.2,
+          y: cy + Math.sin(ang) * 0.2,
+          angle: ang,
+          len: this.rng.float(0.45, 0.95),
+          r: this.rng.float(0.07, 0.13),
+          color: this.rng.pick(palette),
+          alpha: 0.88,
+        });
+      }
+      if (!isRobotic) {
+        const gAng = baseAngle + this.rng.float(-0.6, 0.6);
+        const gDist = this.rng.float(0.25, 0.85);
+        pushDecal({
+          kind: 'gib',
+          x: cx + Math.cos(gAng) * gDist,
+          y: cy + Math.sin(gAng) * gDist,
+          r: this.rng.float(0.08, 0.14),
+          color: '#7f1d1d',
+          bone: this.rng.chance(0.35),
+          alpha: 0.95,
+        });
+      }
+    } else if (intensity === 'death' || intensity === 'extreme' || intensity === 'head_explode') {
+      const isHead = intensity === 'head_explode';
+      const isExtreme = intensity === 'extreme' || isHead;
+      // Central crimson blood pool (or hydraulic oil pool for robots)
+      const pools = isHead ? 3 : isExtreme ? 2 : 1;
+      for (let pIdx = 0; pIdx < pools; pIdx++) {
+        pushDecal({
+          kind: isRobotic ? 'oil' : 'pool',
+          x: cx + this.rng.float(-0.24, 0.24),
+          y: cy + this.rng.float(-0.24, 0.24),
+          r: this.rng.float(isHead ? 0.46 : 0.34, isHead ? 0.72 : 0.56),
+          color: isRobotic ? '#090f1d' : (pIdx === 0 ? '#6e0817' : '#991122'),
+          alpha: 0.9,
+        });
+      }
+      // Radiating arterial spray streaks
+      const streakCount = isHead ? 10 : isExtreme ? 6 : 3;
+      for (let s = 0; s < streakCount; s++) {
+        const ang = isHead
+          ? (s / streakCount) * Math.PI * 2 + this.rng.float(-0.25, 0.25)
+          : hasDir && s < 2
+          ? baseAngle + this.rng.float(-0.45, 0.45)
+          : this.rng.float(0, Math.PI * 2);
+        const dist = this.rng.float(0.18, isHead ? 0.65 : 0.42);
+        pushDecal({
+          kind: isRobotic ? 'oil' : 'streak',
+          x: cx + Math.cos(ang) * dist,
+          y: cy + Math.sin(ang) * dist,
+          angle: ang,
+          len: this.rng.float(isHead ? 0.75 : 0.45, isHead ? 1.55 : 1.05),
+          r: this.rng.float(0.08, isHead ? 0.17 : 0.13),
+          color: this.rng.pick(palette),
+          alpha: this.rng.float(0.8, 0.96),
+        });
+      }
+      // Splattered droplets across surrounding tiles
+      const dropCount = isHead ? 26 : isExtreme ? 16 : 9;
+      for (let i = 0; i < dropCount; i++) {
+        const ang = this.rng.float(0, Math.PI * 2);
+        const dist = this.rng.float(0.2, isHead ? 2.2 : isExtreme ? 1.45 : 1.0);
+        pushDecal({
+          kind: isRobotic ? 'oil' : 'droplet',
+          x: cx + Math.cos(ang) * dist,
+          y: cy + Math.sin(ang) * dist,
+          r: this.rng.float(0.06, isHead ? 0.24 : 0.18),
+          color: this.rng.pick(palette),
+          alpha: this.rng.float(0.74, 0.96),
+        });
+      }
+      // Meat gibs, bone shards & skull/chrome fragments!
+      const gibCount = isHead ? 12 : isExtreme ? 6 : 3;
+      for (let g = 0; g < gibCount; g++) {
+        const ang = this.rng.float(0, Math.PI * 2);
+        const dist = this.rng.float(0.28, isHead ? 2.1 : isExtreme ? 1.35 : 0.92);
+        pushDecal({
+          kind: isRobotic ? 'scrap' : (isHead && g < 5 ? 'skull_frag' : 'gib'),
+          x: cx + Math.cos(ang) * dist,
+          y: cy + Math.sin(ang) * dist,
+          r: this.rng.float(0.09, isHead ? 0.18 : 0.15),
+          color: isRobotic ? '#475569' : (isHead && g < 4 ? '#f1f5f9' : '#7f1d1d'),
+          bone: !isRobotic && (isHead || this.rng.chance(0.45)),
+          chrome: isHead && g >= 5 && g < 8,
+          alpha: 0.96,
+        });
+      }
+    }
+
+    // Keep persistent sector gore decals bounded for locked 60 FPS
+    if (sec.gore.length > 260) {
+      sec.gore.splice(0, sec.gore.length - 260);
+    }
+
+    // Emit dynamic flying gore particles for real-time visceral splat!
+    if (intensity !== 'drip') {
+      this.emit({
+        type: 'goreBurst',
+        x: cx - 0.5,
+        y: cy - 0.5,
+        dirAngle: hasDir ? baseAngle : null,
+        intensity,
+        isRobotic,
+        headExplode: intensity === 'head_explode',
+      });
+    }
+  }
+
+  triggerCranialDetonation(abilityName = 'Cyberware') {
+    const p = this.player;
+    p.headBlown = true;
+    p.hp = 0;
+    p.statuses.sandevistan = 0;
+    p.statuses.cloak = 0;
+    this.deathCause = 'CRANIAL DETONATION';
+    this.deathDetail = `Overheated ${abilityName} ruptured ${p.name}'s skull in a shower of chrome, bone, and gore!`;
+    this.gameOver = true;
+
+    this.spawnGoreSplatter(p.x, p.y, {
+      intensity: 'head_explode',
+      isRobotic: false,
+      fx: p.fx,
+      fy: p.fy,
+    });
+    this.emit({ type: 'shockwave', x: p.x, y: p.y, radius: 2.8, color: '#dc143c' });
+    this.emit({ type: 'shake', amount: 6.0 });
+    this.emit({ type: 'sound', name: 'head_explode' });
+    this.emit({ type: 'floatText', x: p.x, y: p.y, text: 'HEAD EXPLODED!', color: '#ff1133' });
+
+    if (this.hasCyber('biomonitor')) {
+      this.addLog('BIOMONITOR SECOND HEART FAILED: No cranial brainstem signal detected!', 'danger');
+    }
+    this.addLog(
+      `=== CRANIAL DETONATION === Overheated ${abilityName} blew ${p.name}'s head clean off on Turn ${this.turn}!`,
+      'danger'
+    );
+  }
+
+  resleeveCloneInHub() {
+    if (this.mode !== 'roleplay') return false;
+    const p = this.player;
+    const loss = Math.min(p.eddies, Math.round(p.eddies * 0.25));
+    p.eddies -= loss;
+    p.headBlown = false;
+    p.hp = p.maxHp;
+    p.shield = p.maxShield;
+    p.ram = p.maxRam;
+    p.heat = 0;
+    p.statuses = {};
+    this.gameOver = false;
+    this.deathCause = null;
+    this.deathDetail = null;
+    this.enterSector(1, 1, 1);
+    this.addLog(`TRAUMA-TEAM RE-SLEEVE: Cloned replacement cranium in Rust Market (-${loss}€$). Watch your thermal gauge!`, 'warn');
+    this.emit({ type: 'sound', name: 'heal' });
+    return true;
   }
 
   handlePlayerLethal(sourceLabel) {
@@ -2240,6 +3129,7 @@ export class Game {
     }
 
     // 3. Roleplay Mode Checkpoint Respawn vs Classic Permadeath
+    this.spawnGoreSplatter(p.x, p.y, { intensity: 'death', isRobotic: false, fx: p.fx, fy: p.fy });
     if (this.mode === 'roleplay') {
       const loss = Math.min(p.eddies, Math.round(p.eddies * 0.15));
       p.eddies -= loss;
@@ -2249,6 +3139,8 @@ export class Game {
     }
 
     p.hp = 0;
+    this.deathCause = 'FLATLINED';
+    this.deathDetail = `Killed by ${sourceLabel || 'lethal trauma'} on Turn ${this.turn}.`;
     this.gameOver = true;
     this.addLog(`=== FLATLINED === Killed by ${sourceLabel || 'lethal trauma'} on Turn ${this.turn}.`, 'danger');
     this.emit({ type: 'sound', name: 'death' });
@@ -2258,6 +3150,19 @@ export class Game {
     const p = this.player;
     const sec = this.currentSector;
     enemy.hp = 0;
+
+    // Persistent floor gore / hydraulic oil splatter on every enemy kill!
+    this.spawnGoreSplatter(enemy.x, enemy.y, {
+      intensity: enemy._lastHitHeavy || enemy.isBoss ? 'extreme' : 'death',
+      dirX: enemy._lastHitDirX || 0,
+      dirY: enemy._lastHitDirY || 0,
+      isRobotic: !!enemy.isRobotic,
+      fx: enemy.fx,
+      fy: enemy.fy,
+    });
+    if (!enemy.isRobotic) {
+      this.emit({ type: 'sound', name: 'gore', delay: 0.02 });
+    }
 
     if (enemy.isAlly) {
       this.addLog(`Allied ${enemy.name} destroyed!`, 'warn');
@@ -2271,7 +3176,7 @@ export class Game {
         this.addLog(`[Faction Clash] ${enemy.name} was taken down in crossfire.`, 'info');
         this.emit({ type: 'deathBurst', x: enemy.x, y: enemy.y, color: enemy.color, isRobotic: enemy.isRobotic });
       }
-      if (enemy.isBoss || this.rng.chance(0.4)) {
+      if (enemy.isBoss || this.rng.chance(0.08)) {
         const drops = generateLootDrop(this.rng, Math.max(sec.tier, enemy.tier), enemy.isBoss);
         for (const it of drops) {
           sec.items.push({ x: enemy.x, y: enemy.y, item: it });
@@ -2281,16 +3186,27 @@ export class Game {
     }
 
     p.kills++;
-    const ammoDrop = this.rng.int(2, 4);
-    p.ammo += ammoDrop;
+    const ammoDrop = this.rng.chance(0.55) ? this.rng.int(1, 3) : 0;
+    if (ammoDrop > 0) p.ammo += ammoDrop;
     const xpGain = Math.max(8, Math.round(enemy.xp || 24));
     this.gainXP(xpGain);
-    this.addLog(`${enemy.name} neutralized! (+${xpGain} XP, +${ammoDrop} Cells)`, 'kill');
+    this.addLog(`${enemy.name} neutralized! (+${xpGain} XP${ammoDrop > 0 ? `, +${ammoDrop} Cells` : ''})`, 'kill');
     this.emit({ type: 'sound', name: 'kill' });
     this.emit({ type: 'deathBurst', x: enemy.x, y: enemy.y, color: enemy.color, isRobotic: enemy.isRobotic });
 
-    // Loot drop (money is earned by hauling loot/contraband to sell or completing Fixer missions!)
-    if (enemy.isBoss || this.rng.chance(0.58)) {
+    // Sanguine Nanophages Qud trait: organic kills restore HP & vent Heat!
+    if (!enemy.isRobotic && this.hasTrait('vampiric_nanites', p)) {
+      const vampHeal = Math.max(4, Math.round(p.maxHp * 0.08));
+      p.hp = Math.min(p.maxHp, p.hp + vampHeal);
+      const heatVented = Math.min(8, p.heat);
+      if (heatVented > 0) p.heat = Math.max(0, p.heat - heatVented);
+      this.addLog(`Sanguine Nanophages siphon +${vampHeal} HP${heatVented > 0 ? ` & -${Math.round(heatVented)} Heat` : ''}!`, 'heal');
+      this.emit({ type: 'floatText', x: p.x, y: p.y, text: `+${vampHeal} HP`, color: '#fb7185' });
+    }
+
+    // Scarce loot drop (gear & chrome drops are rare — earn Eddies via contracts & prized hauls!)
+    const dropChance = 0.16 + (this.hasTrait('scavenger_eye', p) ? 0.12 : 0);
+    if (enemy.isBoss || this.rng.chance(dropChance)) {
       const drops = generateLootDrop(this.rng, Math.max(sec.tier, enemy.tier), enemy.isBoss);
       for (const it of drops) {
         sec.items.push({ x: enemy.x, y: enemy.y, item: it });
@@ -2326,8 +3242,8 @@ export class Game {
       p.statPoints += 2;
       p.skillPoints += 1;
       if (p.level % 2 === 0) {
-        p.licenseCap += 1;
-        this.addLog(`Neural maturity: +1 Cybernetic License Capacity!`, 'crit');
+        p.baseMaxHeat = (p.baseMaxHeat || 100) + 5;
+        this.addLog(`Neural maturity: +5 Base Max Heat!`, 'crit');
       }
       this.recalcPlayerStats(p, false);
       p.hp = p.maxHp;
@@ -2351,8 +3267,28 @@ export class Game {
       return false;
     }
 
+    const checkOverheatRisk = () => {
+      if (!this.isPlayerOverheated(p)) return false;
+      if (this.rng.chance(0.25)) {
+        this.triggerCranialDetonation(ab.name);
+        return true;
+      }
+      const spikeDmg = Math.max(5, Math.round(p.maxHp * 0.08));
+      this.addLog(
+        `CRITICAL WARNING: Firing ${ab.name} while OVERHEATED! Skull conduits nearly ruptured (25% cranial pop survived, -${spikeDmg} neural dmg)!`,
+        'danger'
+      );
+      this.emit({ type: 'floatText', x: p.x, y: p.y, text: `NEAR POP! -${spikeDmg}`, color: '#ff2244' });
+      this.emit({ type: 'sound', name: 'overheat' });
+      this.emit({ type: 'shake', amount: 2.8 });
+      this.spawnGoreSplatter(p.x, p.y, { intensity: 'light', isRobotic: false, fx: p.fx, fy: p.fy });
+      this.applyDirectDamage(p, spikeDmg, 'neural', 'Overheated Cyberware Surge', false);
+      return this.gameOver;
+    };
+
     // Special case: Chrono-Anchor second press rewinds immediately even while on cooldown!
     if (abilityId === 'chrono_anchor' && p.chronoAnchor) {
+      if (checkOverheatRisk()) return true;
       this.rewindChronoAnchor();
       return true;
     }
@@ -2367,7 +3303,10 @@ export class Game {
     }
 
     const commitCost = () => {
-      p.cooldowns[abilityId] = ab.cooldown;
+      const cdVal = this.hasTrait('chrome_affinity', p) && ab.cooldown > 1
+        ? Math.max(1, Math.round(ab.cooldown * 0.9))
+        : ab.cooldown;
+      p.cooldowns[abilityId] = cdVal;
       if (ab.ramCost) p.ram = Math.max(0, p.ram - ab.ramCost);
       if (ab.heatCost) this.addPlayerHeat(ab.heatCost);
       if (ab.energyCost > 0) this.spendPlayerEnergy(ab.energyCost);
@@ -2376,6 +3315,7 @@ export class Game {
 
     switch (abilityId) {
       case 'sandevistan_surge': {
+        if (checkOverheatRisk()) return true;
         p.statuses.sandevistan = 5;
         this.addLog('SANDEVISTAN ENGAGED! Time dilates — 260 Quickness for 5 turns!', 'crit');
         this.emit({ type: 'shockwave', x: p.x, y: p.y, radius: 2, color: '#22d3ee' });
@@ -2400,6 +3340,7 @@ export class Game {
           this.addLog('No landing space next to target!', 'warn');
           return false;
         }
+        if (checkOverheatRisk()) return true;
         this.afterimages.push({ x: p.x, y: p.y, alpha: 0.9, color: '#f472b6' });
         const leapFromX = p.x;
         const leapFromY = p.y;
@@ -2434,6 +3375,7 @@ export class Game {
           this.addLog('Target outside Cyberdeck signal range.', 'warn');
           return false;
         }
+        if (checkOverheatRisk()) return true;
         const intBonus = Math.max(0, statMod(this.getPlayerStat('INT'))) * 4 + (p.level - 1) * 3;
         const skillMult = this.hasSkill('net_breach') ? 1.3 : 1.0;
         const techMult = target.isRobotic || target.hasCyberware ? 1.5 : 1.0;
@@ -2457,6 +3399,7 @@ export class Game {
           this.addLog('Select a hostile bot, turret, or cyborg to Hijack.', 'warn');
           return false;
         }
+        if (checkOverheatRisk()) return true;
         if (target.isBoss) {
           this.addLog('Boss Black-ICE firewall blocks full Hijack — dealing heavy EMP Stun instead!', 'warn');
           target.statuses.empStun = 3;
@@ -2477,6 +3420,7 @@ export class Game {
       }
 
       case 'hack_ping': {
+        if (checkOverheatRisk()) return true;
         p.statuses.ping = 12;
         sec.explored.fill(1);
         this.addLog('SECTOR PING: Entire local subnet mapped — all hostiles, vaults & terminals revealed!', 'crit');
@@ -2492,6 +3436,7 @@ export class Game {
           this.addLog('No adjacent enemies for Quad Flurry!', 'warn');
           return false;
         }
+        if (checkOverheatRisk()) return true;
         this.addLog(`SPIDER-RIG QUAD FLURRY hits ${adj.length} adjacent foes with all arms!`, 'crit');
         this.emit({ type: 'shockwave', x: p.x, y: p.y, radius: 1, color: '#ff9d00' });
         for (const en of adj) {
@@ -2502,6 +3447,7 @@ export class Game {
       }
 
       case 'phase_cloak': {
+        if (checkOverheatRisk()) return true;
         p.statuses.cloak = 8;
         this.addLog('PHASE-SHIFT CLOAK ACTIVE! You vanish into stealth (8 turns).', 'crit');
         this.emit({ type: 'sound', name: 'cloak' });
@@ -2525,6 +3471,7 @@ export class Game {
           this.addLog('No free tile to fabricate drone.', 'warn');
           return false;
         }
+        if (checkOverheatRisk()) return true;
         const dKey = abilityId === 'deploy_gun_drone' ? 'gun_drone' : 'emp_beetle';
         const tpl = ALLY_DRONES[dKey];
         const scale = 1 + (p.level - 1) * 0.2 + Math.max(0, statMod(this.getPlayerStat('INT'))) * 0.08;
@@ -2532,6 +3479,7 @@ export class Game {
           ...tpl,
           uid: `ally_${dKey}_${Math.random().toString(36).slice(2, 7)}`,
           templateId: dKey,
+          isPlayerDrone: true,
           x: spot.x,
           y: spot.y,
           fx: spot.x + 0.5,
@@ -2564,6 +3512,7 @@ export class Game {
           this.addLog('Select a target within 7 tiles for Mag-Grapple.', 'warn');
           return false;
         }
+        if (checkOverheatRisk()) return true;
         const target = this.getActorAt(tx, ty, sec);
         this.emit({ type: 'beam', x1: p.x, y1: p.y, x2: tx, y2: ty, color: '#ffd000' });
         this.emit({ type: 'sound', name: 'grapple' });
@@ -2613,6 +3562,7 @@ export class Game {
           this.addLog('Landing tile is blocked!', 'warn');
           return false;
         }
+        if (checkOverheatRisk()) return true;
         this.afterimages.push({ x: p.x, y: p.y, alpha: 0.85, color: '#fb923c' });
         const jFromX = p.x;
         const jFromY = p.y;
@@ -2640,6 +3590,7 @@ export class Game {
       }
 
       case 'emp_nova': {
+        if (checkOverheatRisk()) return true;
         const charge = p.capacitorCharge || 0;
         p.capacitorCharge = 0;
         const baseDmg = this.rng.rollDice('2d8+8') + charge;
@@ -2672,6 +3623,7 @@ export class Game {
           this.addLog('No visible hostiles in weapon range for Multi-Lock!', 'warn');
           return false;
         }
+        if (checkOverheatRisk()) return true;
         this.addLog(`SMART-OPTICS MULTI-LOCK SALVO locks onto ${targets.length} targets!`, 'crit');
         for (const t of targets) {
           this.fireRangedAt(t.x, t.y, { freeAction: true, freeAmmo: false });
@@ -2682,9 +3634,11 @@ export class Game {
 
       case 'thermal_purge': {
         if (tx === null || ty === null) return false;
+        if (checkOverheatRisk()) return true;
         const vented = Math.round(p.heat);
         p.heat = 0;
         p.statuses.overheat = 0;
+        p.statuses.torpor = 0;
         const angle = Math.atan2(ty - p.y, tx - p.x);
         const bonus = Math.round(vented * 0.45);
         this.addLog(`THERMAL PURGE! Vented ${vented} Heat as a molten plasma cone (+${bonus} dmg)!`, 'crit');
@@ -2719,11 +3673,14 @@ export class Game {
       }
 
       case 'nanite_surge': {
+        if (checkOverheatRisk()) return true;
         const heal = Math.round(p.maxHp * 0.35);
         p.hp = Math.min(p.maxHp, p.hp + heal);
         p.heat = Math.max(0, p.heat - 35);
         p.statuses.bleed = 0;
         p.statuses.burn = 0;
+        if (p.statuses.overheat > 0) p.statuses.overheat = Math.max(0, p.statuses.overheat - 3);
+        if (p.statuses.torpor > 0) p.statuses.torpor = Math.max(0, p.statuses.torpor - 3);
         p.armorShredded = 0;
         this.addLog(`NANITE SURGE: Restored +${heal} HP, purged statuses, cooled 35 Heat.`, 'heal');
         this.emit({ type: 'floatText', x: p.x, y: p.y, text: `+${heal} HP`, color: '#44ffaa' });
@@ -2733,6 +3690,7 @@ export class Game {
       }
 
       case 'chrono_anchor': {
+        if (checkOverheatRisk()) return true;
         p.chronoAnchor = {
           x: p.x,
           y: p.y,
@@ -2746,6 +3704,296 @@ export class Game {
         this.addLog('CHRONO-TETHER ANCHORED (12 turns). Trigger again or cheat death to REWIND!', 'crit');
         this.emit({ type: 'shockwave', x: p.x, y: p.y, radius: 2, color: '#e080ff' });
         this.emit({ type: 'sound', name: 'sandevistan' });
+        commitCost();
+        return true;
+      }
+
+      // === NEW CYBERWARE VARIANT ABILITIES ===
+
+      case 'hack_pyro_burn': {
+        const target = this.getActorAt(tx, ty, sec);
+        if (!target || target === p || target.isAlly) {
+          this.addLog('Thermal Overwrite requires a target within range 8.', 'warn');
+          return false;
+        }
+        if (distChebyshev(p.x, p.y, target.x, target.y) > ab.range) {
+          this.addLog('Target out of Cyberdeck range (8).', 'warn');
+          return false;
+        }
+        if (checkOverheatRisk()) return true;
+        const intelMod = Math.max(0, statMod(this.getPlayerStat('INT')));
+        const hackMult = this.hasSkill('net_breach') ? 1.3 : 1.0;
+        const dmg = Math.round((14 + intelMod * 3 + p.level * 3 + this.rng.int(1, 8)) * hackMult);
+        target.statuses = target.statuses || {};
+        target.statuses.burn = Math.max(target.statuses.burn || 0, 5);
+        for (let oy = -1; oy <= 1; oy++) {
+          for (let ox = -1; ox <= 1; ox++) {
+            const fx = target.x + ox;
+            const fy = target.y + oy;
+            if (fx <= 0 || fx >= sec.width - 1 || fy <= 0 || fy >= sec.height - 1) continue;
+            const t = sec.tiles[fy * sec.width + fx];
+            if ((t === TILES.FLOOR || t === TILES.BUILDING_FLOOR) && ((ox === 0 && oy === 0) || this.rng.chance(0.55))) {
+              sec.tiles[fy * sec.width + fx] = TILES.FIRE;
+              sec.fireTurns[fy * sec.width + fx] = 6;
+            }
+          }
+        }
+        this.emit({ type: 'beam', x1: p.x, y1: p.y, x2: target.x, y2: target.y, color: '#f97316', curved: true });
+        this.emit({ type: 'floatText', x: target.x, y: target.y, text: `IGNITED -${dmg}`, color: '#f97316' });
+        this.emit({ type: 'impactBurst', x: target.x, y: target.y, count: 14, color: '#f97316', speed: 3.2 });
+        this.emit({ type: 'sound', name: 'explosion' });
+        this.addLog(`THERMAL OVERWRITE cooks ${target.name}'s chrome for ${dmg} Thermal dmg + 5t Burn!`, 'crit');
+        this.applyDirectDamage(target, dmg, 'thermal', 'Thermal Overwrite', true);
+        commitCost();
+        return true;
+      }
+
+      case 'hack_static_blind': {
+        const target = this.getActorAt(tx, ty, sec);
+        if (!target || target === p || target.isAlly) {
+          this.addLog('Optic-Arc Scramble requires a target within range 8.', 'warn');
+          return false;
+        }
+        if (distChebyshev(p.x, p.y, target.x, target.y) > ab.range) {
+          this.addLog('Target out of Cyberdeck range (8).', 'warn');
+          return false;
+        }
+        if (checkOverheatRisk()) return true;
+        const intelMod = Math.max(0, statMod(this.getPlayerStat('INT')));
+        const hackMult = this.hasSkill('net_breach') ? 1.3 : 1.0;
+        const dmg = Math.round((12 + intelMod * 3 + p.level * 3 + this.rng.int(1, 6)) * hackMult);
+        target.statuses = target.statuses || {};
+        target.statuses.blind = Math.max(target.statuses.blind || 0, 5);
+        this.emit({ type: 'beam', x1: p.x, y1: p.y, x2: target.x, y2: target.y, color: '#38bdf8', curved: true });
+        this.emit({ type: 'floatText', x: target.x, y: target.y, text: `SCRAMBLED -${dmg}`, color: '#38bdf8' });
+        this.emit({ type: 'impactBurst', x: target.x, y: target.y, count: 12, color: '#38bdf8', speed: 3.0 });
+        this.emit({ type: 'sound', name: 'emp' });
+        this.addLog(`OPTIC-ARC SCRAMBLE electrocutes ${target.name} for ${dmg} Electric dmg & scrambles optics (-6 Acc, 5t)!`, 'crit');
+        this.applyDirectDamage(target, dmg, 'electric', 'Optic-Arc Scramble', true);
+        if (sec.tiles[target.y * sec.width + target.x] === TILES.WATER) {
+          this.conductWaterShock(target.x, target.y, Math.round(dmg * 0.7), target, true);
+        }
+        commitCost();
+        return true;
+      }
+
+      case 'hack_cranial_cascade': {
+        const initial = this.getActorAt(tx, ty, sec);
+        if (!initial || initial === p || initial.isAlly) {
+          this.addLog('Cranial Cascade requires a target within range 8.', 'warn');
+          return false;
+        }
+        if (distChebyshev(p.x, p.y, initial.x, initial.y) > ab.range) {
+          this.addLog('Target out of Blackwall range (8).', 'warn');
+          return false;
+        }
+        if (checkOverheatRisk()) return true;
+        const intelMod = Math.max(0, statMod(this.getPlayerStat('INT')));
+        const hackMult = this.hasSkill('net_breach') ? 1.3 : 1.0;
+        const baseDmg = Math.round((24 + intelMod * 4 + p.level * 4 + this.rng.int(2, 10)) * hackMult);
+
+        commitCost();
+        if (this.gameOver) return true;
+
+        const hitSet = new Set();
+        let current = initial;
+        let prevX = p.x;
+        let prevY = p.y;
+        let jumps = 0;
+        const maxJumps = 6;
+
+        while (current && jumps < maxJumps && !this.gameOver) {
+          hitSet.add(current.uid || current);
+          const jumpDmg = Math.max(12, Math.round(baseDmg * Math.pow(0.9, jumps)));
+          this.emit({ type: 'beam', x1: prevX, y1: prevY, x2: current.x, y2: current.y, color: '#ff1f44', curved: true });
+          const willPop = current.hp <= jumpDmg;
+          this.emit({
+            type: 'floatText',
+            x: current.x,
+            y: current.y,
+            text: willPop ? 'HEAD POPPED!' : `CRANIAL -${jumpDmg}`,
+            color: '#ff1f44',
+          });
+          if (willPop) {
+            this.spawnGoreSplatter(current.x, current.y, { intensity: 'extreme', isRobotic: !!current.isRobotic, fx: current.fx, fy: current.fy });
+            this.emit({ type: 'shockwave', x: current.x, y: current.y, radius: 1.8, color: '#ff1f44' });
+            this.emit({ type: 'sound', name: 'head_pop' });
+            this.addLog(`CRANIAL CASCADE detonates ${current.name}'s skull (${jumpDmg} neural dmg)!`, 'danger');
+          } else {
+            this.emit({ type: 'sound', name: 'hack' });
+            this.addLog(`CRANIAL CASCADE fries ${current.name}'s cortex for ${jumpDmg} neural dmg!`, 'crit');
+          }
+
+          prevX = current.x;
+          prevY = current.y;
+          this.applyDirectDamage(current, jumpDmg, 'neural', 'Cranial Cascade', true);
+
+          let nextVictim = null;
+          let bestD = 4.6;
+          for (const cand of sec.enemies) {
+            if (cand.hp <= 0 || cand.isAlly || hitSet.has(cand.uid || cand)) continue;
+            const d = distEuclid(prevX, prevY, cand.x, cand.y);
+            if (d <= bestD) {
+              bestD = d;
+              nextVictim = cand;
+            }
+          }
+          if (!nextVictim) break;
+
+          jumps++;
+          this.addLog(`BLACKWALL CASCADE JUMPS (#${jumps}) → +18 feedback Heat slams into YOUR chrome!`, 'warn');
+          this.emit({ type: 'floatText', x: p.x, y: p.y, text: `CASCADE +18H!`, color: '#ff4d2e' });
+          this.addPlayerHeat(18);
+          if (this.gameOver) return true;
+
+          if (this.isPlayerOverheated(p)) {
+            if (this.rng.chance(0.35)) {
+              p.headBlown = true;
+              p.hp = 0;
+              this.gameOver = true;
+              this.deathCause = 'CRANIAL DETONATION';
+              this.deathDetail = `Cranial Cascade Blackwall feedback jumped ${jumps} times and blew your own skull apart!`;
+              this.spawnGoreSplatter(p.x, p.y, { intensity: 'extreme', isRobotic: false, fx: p.fx, fy: p.fy });
+              this.emit({ type: 'floatText', x: p.x, y: p.y, text: 'BLACKWALL HEAD POP!', color: '#ff0033' });
+              this.emit({ type: 'shockwave', x: p.x, y: p.y, radius: 3.0, color: '#ff0033' });
+              this.emit({ type: 'shake', amount: 6.5 });
+              this.emit({ type: 'sound', name: 'head_pop' });
+              this.addLog('=== BLACKWALL SELF-DETONATION === Cranial Cascade chained too far and BLEW YOUR OWN HEAD UP!', 'danger');
+              return true;
+            }
+          }
+          current = nextVictim;
+        }
+        return true;
+      }
+
+      case 'mark_weakpoint': {
+        const target = this.getActorAt(tx, ty, sec);
+        if (!target || target === p || target.isAlly) {
+          this.addLog('Mark Target requires a target within range 10.', 'warn');
+          return false;
+        }
+        if (distChebyshev(p.x, p.y, target.x, target.y) > ab.range) {
+          this.addLog('Target out of optic range (10).', 'warn');
+          return false;
+        }
+        if (checkOverheatRisk()) return true;
+        target.statuses = target.statuses || {};
+        target.statuses.marked = Math.max(target.statuses.marked || 0, 6);
+        this.emit({ type: 'floatText', x: target.x, y: target.y, text: 'WEAKPOINT MARKED!', color: '#f59e0b' });
+        this.emit({ type: 'sound', name: 'scan' });
+        this.addLog(`PREDATOR OPTICS locked onto ${target.name} (+4 PV & +35% Crit for 6t)!`, 'crit');
+        commitCost();
+        return true;
+      }
+
+      case 'berserk_overdrive': {
+        if (checkOverheatRisk()) return true;
+        p.statuses.berserk = 6;
+        this.addLog('BERSERK OVERDRIVE ENGAGED! +50% Melee Dmg, +4 AV, +2 PV & 10% kill lifesteal (6s, +16 Heat/s)!', 'crit');
+        this.emit({ type: 'shockwave', x: p.x, y: p.y, radius: 2, color: '#ef4444' });
+        this.emit({ type: 'sound', name: 'sandevistan' });
+        commitCost();
+        return true;
+      }
+
+      case 'ballistic_lock': {
+        if (checkOverheatRisk()) return true;
+        p.statuses.ballisticLock = 4;
+        this.addLog('BALLISTIC LOCK ENGAGED! Subdermal titanium scales harden (+6 AV for 4 turns)!', 'crit');
+        this.emit({ type: 'shockwave', x: p.x, y: p.y, radius: 1.5, color: '#94a3b8' });
+        this.emit({ type: 'sound', name: 'scan' });
+        commitCost();
+        return true;
+      }
+
+      case 'seismic_stomp': {
+        if (checkOverheatRisk()) return true;
+        const strMod = Math.max(0, statMod(this.getPlayerStat('STR')));
+        const dmg = this.rng.rollDice('2d6+6') + strMod * 2;
+        this.addLog(`SEISMIC STOMP shakes the deck (${dmg} kinetic dmg + knockback)!`, 'crit');
+        this.emit({ type: 'shockwave', x: p.x, y: p.y, radius: 2.5, color: '#cbd5e1' });
+        this.emit({ type: 'shake', amount: 3.5 });
+        this.emit({ type: 'sound', name: 'explosion' });
+        for (const en of sec.enemies.slice()) {
+          if (en.hp <= 0 || en.isAlly) continue;
+          if (distEuclid(p.x, p.y, en.x, en.y) <= 2.4) {
+            en.statuses = en.statuses || {};
+            en.statuses.empStun = Math.max(en.statuses.empStun || 0, 2);
+            this.applyDirectDamage(en, dmg, 'kinetic', 'Seismic Stomp', true);
+            if (en.hp > 0) {
+              this.knockbackActor(en, Math.sign(en.x - p.x), Math.sign(en.y - p.y), 2, 0, true);
+            }
+          }
+        }
+        commitCost();
+        return true;
+      }
+
+      case 'gorilla_uppercut': {
+        const target = this.getActorAt(tx, ty, sec);
+        if (!target || target === p || target.isAlly || distChebyshev(p.x, p.y, target.x, target.y) > 2) {
+          this.addLog('Shockwave Uppercut requires a target within 2 tiles.', 'warn');
+          return false;
+        }
+        if (checkOverheatRisk()) return true;
+        const strMod = Math.max(0, statMod(this.getPlayerStat('STR')));
+        const dmg = this.rng.rollDice('2d8+6') + strMod * 2;
+        this.emit({ type: 'floatText', x: target.x, y: target.y, text: `UPPERCUT -${dmg}!`, color: '#fb923c' });
+        this.emit({ type: 'shake', amount: 3.2 });
+        this.emit({ type: 'sound', name: 'melee_heavy' });
+        this.addLog(`SHOCKWAVE UPPERCUT launches ${target.name} 4 tiles (${dmg} kinetic dmg)!`, 'crit');
+        this.applyDirectDamage(target, dmg, 'kinetic', 'Gorilla Uppercut', true);
+        if (target.hp > 0) {
+          this.knockbackActor(target, Math.sign(target.x - p.x), Math.sign(target.y - p.y), 4, 0, true);
+        }
+        commitCost();
+        return true;
+      }
+
+      case 'monowire_sweep': {
+        if (tx === null || ty === null) return false;
+        if (checkOverheatRisk()) return true;
+        const angle = Math.atan2(ty - p.y, tx - p.x);
+        const agiMod = Math.max(0, statMod(this.getPlayerStat('AGI')));
+        const dmg = this.rng.rollDice('2d6+5') + agiMod * 2;
+        this.addLog(`THERMAL GARROTE sweeps a 3-tile fiery monowire arc!`, 'crit');
+        this.emit({ type: 'sound', name: 'slash' });
+        this.emit({ type: 'shockwave', x: p.x, y: p.y, radius: 2.8, color: '#f43f5e' });
+        for (const en of sec.enemies.slice()) {
+          if (en.hp <= 0 || en.isAlly) continue;
+          const d = distEuclid(p.x, p.y, en.x, en.y);
+          if (d > 3.4) continue;
+          let diff = Math.abs(Math.atan2(en.y - p.y, en.x - p.x) - angle);
+          if (diff > Math.PI) diff = 2 * Math.PI - diff;
+          if (diff <= 0.95) {
+            en.statuses = en.statuses || {};
+            en.statuses.burn = Math.max(en.statuses.burn || 0, 4);
+            if (!en.isRobotic) en.statuses.bleed = Math.max(en.statuses.bleed || 0, 4);
+            this.emit({ type: 'floatText', x: en.x, y: en.y, text: `WHIP -${dmg}`, color: '#f43f5e' });
+            this.applyDirectDamage(en, dmg, 'monomolecular', 'Thermal Monowire', true);
+          }
+        }
+        commitCost();
+        return true;
+      }
+
+      case 'phantom_vault': {
+        if (tx === null || ty === null || distChebyshev(p.x, p.y, tx, ty) > 4 || !this.isWalkable(tx, ty, sec)) {
+          this.addLog('Phantom Vault requires a walkable tile within 4 tiles.', 'warn');
+          return false;
+        }
+        if (checkOverheatRisk()) return true;
+        const fromX = p.x;
+        const fromY = p.y;
+        this.afterimages.push({ x: fromX, y: fromY, alpha: 0.85, color: '#a78bfa' });
+        p.x = tx;
+        p.y = ty;
+        p.fx = tx + 0.5;
+        p.fy = ty + 0.5;
+        this.emit({ type: 'slide', actorId: 'player', fromX, fromY, toX: tx, toY: ty, duration: 0.14, arc: true });
+        this.emit({ type: 'sound', name: 'cloak' });
+        this.addLog('PHANTOM VAULT: Silently vaulted across the deck!', 'info');
         commitCost();
         return true;
       }
@@ -2839,7 +4087,11 @@ export class Game {
           const dmg = this.rng.rollDice(dice);
           this.emit({ type: 'floatText', x, y, text: `-${dmg}`, color: '#ff6600' });
           if (dmgType === 'electric' && (actor.isRobotic || actor.hasCyberware)) {
-            actor.statuses.empStun = Math.max(actor.statuses.empStun || 0, 4);
+            if (actor === this.player && this.hasTrait('emp_insulated', actor)) {
+              this.emit({ type: 'floatText', x, y, text: 'FARADAY BLOCK!', color: '#38bdf8' });
+            } else {
+              actor.statuses.empStun = Math.max(actor.statuses.empStun || 0, 4);
+            }
           }
           if (dmgType === 'acid') {
             actor.armorShredded = Math.min(8, (actor.armorShredded || 0) + 3);
@@ -2904,7 +4156,11 @@ export class Game {
   applyTileHazard(actor, sec) {
     const t = sec.tiles[actor.y * sec.width + actor.x];
     if (t === TILES.FIRE) {
-      if (actor === this.player && this.hasCyber('plasma_vent')) return;
+      if (actor === this.player) {
+        const fireHeat = this.hasCyber('plasma_vent') ? 6 : 14;
+        this.addPlayerHeat(fireHeat);
+        if (this.hasCyber('plasma_vent')) return;
+      }
       this.applyDirectDamage(actor, 5, 'thermal', 'Plasma Fire');
     } else if (t === TILES.ACID) {
       if (actor === this.player && this.hasCyber('thruster_legs')) return;
@@ -3062,14 +4318,16 @@ export class Game {
       }
     }
 
-    const datashard = createValuable(sec.tier >= 3 ? 'neuro_chip' : 'corp_keycard');
     let lootNote = '';
-    if (datashard) {
-      if (this.addItemToInventory(p, datashard, null, true)) {
-        lootNote = ` Extracted ${datashard.name} (fence for €$).`;
-      } else {
-        sec.items.push({ x: p.x, y: p.y, item: datashard });
-        lootNote = ` Dropped ${datashard.name} at feet.`;
+    if (this.rng.chance(0.35)) {
+      const datashard = createValuable(sec.tier >= 3 ? 'neuro_chip' : 'corp_keycard');
+      if (datashard) {
+        if (this.addItemToInventory(p, datashard, null, true)) {
+          lootNote = ` Extracted ${datashard.name} (fence for €$).`;
+        } else {
+          sec.items.push({ x: p.x, y: p.y, item: datashard });
+          lootNote = ` Dropped ${datashard.name} at feet.`;
+        }
       }
     }
     this.gainXP(18 + sec.tier * 8);
@@ -3094,16 +4352,13 @@ export class Game {
   openChest(x, y) {
     const sec = this.currentSector;
     sec.tiles[y * sec.width + x] = TILES.CHEST_OPEN;
-    const count = this.rng.int(1, 2);
     const lootNames = [];
-    for (let i = 0; i < count; i++) {
-      const drops = generateLootDrop(this.rng, sec.tier + (this.rng.chance(0.35) ? 1 : 0), false);
-      for (const it of drops) {
-        if (!this.addItemToInventory(this.player, it, null, true)) {
-          sec.items.push({ x, y, item: it });
-        }
-        lootNames.push(it.name);
+    const drops = generateLootDrop(this.rng, sec.tier + (this.rng.chance(0.15) ? 1 : 0), false);
+    for (const it of drops) {
+      if (!this.addItemToInventory(this.player, it, null, true)) {
+        sec.items.push({ x, y, item: it });
       }
+      lootNames.push(it.name);
     }
     this.addLog(`Looted Cyber-Stash: ${lootNames.join(', ')}!`, 'loot');
     this.emit({ type: 'sound', name: 'loot' });
@@ -3639,21 +4894,27 @@ export class Game {
 
     switch (item.subtype) {
       case 'heal': {
-        const amt = Math.round(p.maxHp * (item.healPct || 0.45)) + (item.healFlat || 15);
+        const allergy = this.hasTrait('tonic_allergy', p);
+        const rawAmt = Math.round(p.maxHp * (item.healPct || 0.45)) + (item.healFlat || 15);
+        const amt = allergy ? Math.max(5, Math.round(rawAmt * 0.65)) : rawAmt;
         p.hp = Math.min(p.maxHp, p.hp + amt);
         p.statuses.bleed = 0;
-        this.addLog(`Injected ${item.name}: +${amt} HP!`, 'heal');
+        this.addLog(`Injected ${item.name}: +${amt} HP${allergy ? ' (Med-Gel Allergy: -35% heal, +12 Heat!)' : '!'}`, allergy ? 'warn' : 'heal');
         this.emit({ type: 'floatText', x: p.x, y: p.y, text: `+${amt} HP`, color: '#39ff14' });
         this.emit({ type: 'sound', name: 'heal' });
         consumeOne();
+        if (allergy) this.addPlayerHeat(12);
         this.spendPlayerEnergy(600);
         return true;
       }
       case 'coolant': {
-        p.heat = Math.max(0, p.heat - 60);
+        p.heat = Math.max(0, p.heat - 75);
         p.statuses.overheat = 0;
+        p.statuses.torpor = 0;
         p.ram = Math.min(p.maxRam, p.ram + 8);
-        this.addLog(`Used ${item.name}: -60 Heat, +8 RAM!`, 'heal');
+        this.addLog(`Used ${item.name}: -75 Heat, cleared Overheat & Torpor, +8 RAM!`, 'heal');
+        this.emit({ type: 'floatText', x: p.x, y: p.y, text: 'CRYO FLUSH!', color: '#38bdf8' });
+        this.emit({ type: 'impactBurst', x: p.x, y: p.y, count: 14, color: '#38bdf8', speed: 3.0 });
         this.emit({ type: 'sound', name: 'heal' });
         consumeOne();
         this.spendPlayerEnergy(400);
@@ -3668,14 +4929,17 @@ export class Game {
         return true;
       }
       case 'adrenaline': {
-        const healAmt = Math.round(p.maxHp * 0.3);
+        const allergy = this.hasTrait('tonic_allergy', p);
+        const rawHeal = Math.round(p.maxHp * 0.3);
+        const healAmt = allergy ? Math.max(4, Math.round(rawHeal * 0.65)) : rawHeal;
         p.hp = Math.min(p.maxHp, p.hp + healAmt);
         p.shield = Math.min(p.maxShield + 20, p.shield + 20);
         p.statuses.stim = Math.max(p.statuses.stim || 0, 6);
-        this.addLog(`BLACK-LACE ADRENALINE! +${healAmt} HP, +20 Overshield, 6t Stim!`, 'crit');
+        this.addLog(`BLACK-LACE ADRENALINE! +${healAmt} HP, +20 Overshield, 6t Stim${allergy ? ' (Med-Gel Allergy: +12 Heat!)' : '!'}`, allergy ? 'warn' : 'crit');
         this.emit({ type: 'floatText', x: p.x, y: p.y, text: 'ADRENALINE!', color: '#f472b6' });
         this.emit({ type: 'sound', name: 'sandevistan' });
         consumeOne();
+        if (allergy) this.addPlayerHeat(12);
         this.spendPlayerEnergy(400);
         return true;
       }
@@ -3686,8 +4950,10 @@ export class Game {
         return true;
       }
       case 'license': {
-        p.licenseCap += 1;
-        this.addLog(`CREDIT WEDGE CONSUMED! Cybernetic License Capacity increased to ${this.getLicenseCap()}!`, 'crit');
+        p.baseMaxHeat = (p.baseMaxHeat || 100) + 10;
+        p.baseHeatCool = (p.baseHeatCool ?? 2) + 1;
+        this.recalcPlayerStats(p, false);
+        this.addLog(`THERMAL SINK MICROCHIP INSTALLED! +10 Max Heat & +1 Heat/s cooling!`, 'crit');
         this.emit({ type: 'sound', name: 'levelup' });
         consumeOne();
         return true;
@@ -3715,6 +4981,7 @@ export class Game {
   }
 
   canInstallCyberneticsHere() {
+    if (this.currentSector?.clinicLocked && !this.hasCyber('autodoc_rig')) return false;
     return this.currentSector.safe || this.hasCyber('autodoc_rig') || this.isNearOpenRipperdoc();
   }
 
@@ -3730,16 +4997,25 @@ export class Game {
     const def = CYBERNETICS[item.cyberId];
     if (!def) return false;
 
-    if (targetSlot && targetSlot !== def.slot) {
-      this.addLog(`${def.name} requires the [${def.slot.toUpperCase()}] socket (not ${targetSlot.toUpperCase()})!`, 'warn');
+    const parsed = targetSlot ? parseCyberSlotRef(targetSlot) : null;
+    if (parsed && parsed.region !== def.slot) {
+      this.addLog(`${def.name} requires a [${def.slot.toUpperCase()}] socket (not ${parsed.region.toUpperCase()})!`, 'warn');
       return false;
     }
 
-    const existingId = p.cybernetics[def.slot];
-    const existingCost = existingId ? CYBERNETICS[existingId].licenseCost : 0;
-    const projectedUsed = this.getLicenseUsed(p) - existingCost + def.licenseCost;
-    if (projectedUsed > this.getLicenseCap(p)) {
-      this.addLog(`Insufficient Cyber-License Capacity! Need ${projectedUsed}/${this.getLicenseCap(p)}. Loot Credit Wedges or level up!`, 'warn');
+    p.cybernetics = normalizeCybernetics(p.cybernetics);
+    const regionSlots = p.cybernetics[def.slot];
+    if (!regionSlots) return false;
+
+    let slotIndex = parsed && parsed.index !== null && parsed.index >= 0 && parsed.index < regionSlots.length
+      ? parsed.index
+      : regionSlots.findIndex((cid) => !cid);
+    if (slotIndex === -1) slotIndex = 0;
+
+    // Prevent installing duplicate non-stackable cybernetics (unless replacing the exact slot holding it)
+    const existingId = regionSlots[slotIndex];
+    if (!def.stackable && this.hasCyber(def.id, p) && existingId !== def.id) {
+      this.addLog(`${def.name} is already wired into your rig!`, 'warn');
       return false;
     }
 
@@ -3754,7 +5030,8 @@ export class Game {
       this.addItemToInventory(p, createCyberneticItem(existingId), vacatedGridSlot);
     }
 
-    p.cybernetics[def.slot] = def.id;
+    regionSlots[slotIndex] = def.id;
+    this.lastInstalledSlotKey = `${def.slot}:${slotIndex}`;
     this.recalcPlayerStats(p, false);
     if (def.passive?.maxShield) p.shield = p.maxShield;
     if (def.passive?.maxRam) p.ram = p.maxRam;
@@ -3763,25 +5040,43 @@ export class Game {
       p.shield = p.maxShield;
       p.ram = p.maxRam;
     }
-    this.addLog(`CHROME INSTALLED: ${def.name} wired into [${def.slot.toUpperCase()}]!`, 'crit');
+    this.addLog(`CHROME INSTALLED: ${def.name} wired into [${def.slot.toUpperCase()} #${slotIndex + 1}]!`, 'crit');
     this.emit({ type: 'sound', name: 'surgery' });
     this.emit({ type: 'autosave' });
     return true;
   }
 
-  removeCybernetic(slot, targetGridSlot = null) {
+  removeCybernetic(slotRef, targetGridSlot = null) {
     const p = this.player;
     if (!this.canInstallCyberneticsHere()) {
       this.addLog('Visit Doc Vex (or install Portable Auto-Doc) to remove chrome.', 'warn');
       return false;
     }
-    const existingId = p.cybernetics[slot];
+    p.cybernetics = normalizeCybernetics(p.cybernetics);
+    const parsed = parseCyberSlotRef(slotRef);
+    if (!parsed) return false;
+    const regionSlots = p.cybernetics[parsed.region];
+    if (!regionSlots) return false;
+
+    let slotIndex = parsed.index;
+    if (slotIndex === null || slotIndex < 0 || slotIndex >= regionSlots.length) {
+      // Fallback: remove last occupied socket in this region
+      for (let i = regionSlots.length - 1; i >= 0; i--) {
+        if (regionSlots[i]) {
+          slotIndex = i;
+          break;
+        }
+      }
+    }
+    if (slotIndex === null || slotIndex < 0) return false;
+
+    const existingId = regionSlots[slotIndex];
     if (!existingId) return false;
     if (existingId === 'spider_rig') {
       this.unequipSlot('extraHandL');
       this.unequipSlot('extraHandR');
     }
-    p.cybernetics[slot] = null;
+    regionSlots[slotIndex] = null;
     this.addItemToInventory(p, createCyberneticItem(existingId), targetGridSlot);
     this.recalcPlayerStats(p, false);
     this.addLog(`Removed ${CYBERNETICS[existingId].name} and stored in backpack.`, 'info');
@@ -3974,16 +5269,18 @@ export class Game {
 
   getBuyPrice(item) {
     const egoDiscount = clamp(statMod(this.getPlayerStat('EGO')) * 0.04, -0.15, 0.25);
-    return Math.max(10, Math.round((item.value || 40) * (1 - egoDiscount)));
+    const traitAdj = (this.hasTrait('street_hustler') ? -0.15 : 0) + (this.hasTrait('corp_bounty') ? 0.2 : 0);
+    return Math.max(10, Math.round((item.value || 40) * Math.max(0.5, 1 - egoDiscount + traitAdj)));
   }
 
   getSellPrice(item) {
     const gunsmithBonus = this.hasSkill('gunsmith_master') ? 0.15 : 0;
+    const traitAdj = (this.hasTrait('street_hustler') ? 0.15 : 0) + (this.hasTrait('corp_bounty') ? -0.15 : 0);
     const egoBonus = clamp(statMod(this.getPlayerStat('EGO')) * 0.03, -0.08, 0.18);
     if (item?.kind === 'valuable') {
-      return Math.max(12, Math.round((item.value || 50) * (0.65 + egoBonus + gunsmithBonus)));
+      return Math.max(12, Math.round((item.value || 50) * Math.max(0.35, 0.65 + egoBonus + gunsmithBonus + traitAdj)));
     }
-    return Math.max(4, Math.round((item.value || 30) * (0.28 + egoBonus * 0.5 + gunsmithBonus)));
+    return Math.max(4, Math.round((item.value || 30) * Math.max(0.15, 0.28 + egoBonus * 0.5 + gunsmithBonus + traitAdj)));
   }
 
   sellAllValuables() {
@@ -4061,8 +5358,10 @@ export class Game {
     p.eddies += c.rewardEddies || 0;
     if (c.rewardXp) this.gainXP(c.rewardXp);
     if (c.rewardLicense) {
-      p.licenseCap += 1;
-      this.addLog('Contract Bonus: +1 Cybernetic License Capacity!', 'crit');
+      p.baseMaxHeat = (p.baseMaxHeat || 100) + 10;
+      p.baseHeatCool = (p.baseHeatCool ?? 2) + 1;
+      this.recalcPlayerStats(p, false);
+      this.addLog('Contract Bonus: +10 Max Heat & +1 Heat/s cooling!', 'crit');
     }
     if (c.rewardCybernetic) {
       const cyb = this.rng.pick(CYBERNETIC_LIST);
@@ -4144,6 +5443,7 @@ export class Game {
     // Tick actor statuses
     if (actor.statuses.bleed > 0) {
       actor.statuses.bleed--;
+      this.spawnGoreSplatter(actor.x, actor.y, { intensity: 'drip', isRobotic: !!actor.isRobotic, fx: actor.fx, fy: actor.fy });
       this.applyDirectDamage(actor, 3, 'monomolecular', 'Bleed');
       if (actor.hp <= 0) return;
     }
@@ -4232,8 +5532,8 @@ export class Game {
     const canShoot = (actor.range || 1) > 1 && d <= actor.range + 0.5 && hasLOS;
     if (canShoot) {
       if (actor.ai === 'hacker' && target === this.player && this.rng.chance(0.45)) {
-        this.addPlayerHeat(12);
-        this.addLog(`${actor.name} runs OVERHEAT daemon on your chrome (+12 Heat)!`, 'danger');
+        this.addPlayerHeat(22);
+        this.addLog(`${actor.name} runs OVERHEAT daemon on your chrome (+22 Heat)!`, 'danger');
       }
       // Boss Special Barrage every 3rd combat turn!
       actor.bossTick = (actor.bossTick || 0) + 1;
@@ -4280,9 +5580,10 @@ export class Game {
       const p = this.player;
       const d = distEuclid(actor.x, actor.y, p.x, p.y);
       const isCloaked = (p.statuses.cloak || 0) > 0;
+      const detectRange = this.hasCyber('lynx_paws') ? 7.8 : 12;
       const canSeePlayer =
         !isCloaked &&
-        d <= 12 &&
+        d <= detectRange &&
         hasLineOfSight(actor.x, actor.y, p.x, p.y, (x, y) => this.isOpaque(x, y, sec));
       if (canSeePlayer) {
         actor.alerted = true;
@@ -4360,6 +5661,7 @@ export class Game {
       for (let tx = minX; tx <= maxX; tx++) {
         if (tx < 0 || tx >= sec.width || ty < 0 || ty >= sec.height) return false;
         if (sec === this.currentSector && this.isElevatorDoorClosed(tx, ty)) return false;
+        if (isPlayer && this.isTileBlockedByBuildingGuard(tx, ty, sec)) return false;
         const t = sec.tiles[ty * sec.width + tx];
         if (t === TILES.DOOR_CLOSED && isPlayer) {
           sec.tiles[ty * sec.width + tx] = TILES.DOOR_OPEN;
@@ -4369,6 +5671,15 @@ export class Game {
         }
         if (t === TILES.STREET_GATE && !isPlayer) return false;
         if (!getTileInfo(t).walkable) return false;
+      }
+    }
+    // Uncleared entrance guards physically block the doorway with solid collision!
+    if (isPlayer && sec.npcs && sec.npcs.length > 0) {
+      for (const n of sec.npcs) {
+        if (!n.isGuard || n.cleared) continue;
+        const gx = Number.isFinite(n.fx) ? n.fx : n.x + 0.5;
+        const gy = Number.isFinite(n.fy) ? n.fy : n.y + 0.5;
+        if (Math.hypot(fx - gx, fy - gy) < radius + 0.42) return false;
       }
     }
     return true;
@@ -4443,6 +5754,11 @@ export class Game {
   triggerDash(dirX = 0, dirY = 0) {
     if (this.gameOver) return false;
     const p = this.player;
+    if ((p.statuses.torpor || 0) > 0) {
+      this.addLog('TORPOR locks your leg servos — cannot Dodge-Dash!', 'warn');
+      this.emit({ type: 'floatText', x: p.x, y: p.y, text: 'TORPOR!', color: '#ff4d2e' });
+      return false;
+    }
     if ((p.rtDashCd || 0) > 0 || (p.statuses.empStun || 0) > 0) return false;
 
     let dx = dirX;
@@ -4452,16 +5768,23 @@ export class Game {
       dy = Math.sin(p.aimAngle || 0);
     }
     const len = Math.hypot(dx, dy) || 1;
+    const hasThrusters = this.hasCyber('thruster_legs');
     p.rtDashDx = dx / len;
     p.rtDashDy = dy / len;
-    p.rtDashTimer = 0.14;
-    p.rtInvuln = 0.24;
+    p.rtDashTimer = hasThrusters ? 0.17 : 0.14;
+    p.rtDashBoost = hasThrusters;
+    p.rtInvuln = hasThrusters ? 0.3 : 0.24;
     const sdv = (p.statuses.sandevistan || 0) > 0;
-    p.rtDashCd = sdv ? 0.36 : 0.82;
-    if (!sdv && !this.currentSector.safe) this.addPlayerHeat(4);
+    p.rtDashCd = hasThrusters ? (sdv ? 0.28 : 0.56) : (sdv ? 0.36 : 0.82);
 
-    this.afterimages.push({ x: p.fx - 0.5, y: p.fy - 0.5, alpha: 0.9, color: sdv ? '#22d3ee' : '#38bdf8' });
-    this.emit({ type: 'sound', name: 'cloak' });
+    // Thrust-Vector Ankles generate +20 Heat per boosted thruster dash (normal human dodge adds 0 Heat)!
+    if (hasThrusters) {
+      this.addPlayerHeat(20);
+      this.emit({ type: 'impactBurst', x: p.x, y: p.y, count: 10, color: '#fb923c', speed: 3.4 });
+    }
+
+    this.afterimages.push({ x: p.fx - 0.5, y: p.fy - 0.5, alpha: 0.9, color: hasThrusters ? '#fb923c' : sdv ? '#22d3ee' : '#38bdf8' });
+    this.emit({ type: 'sound', name: hasThrusters ? 'plasma' : 'cloak' });
     return true;
   }
 
@@ -4477,7 +5800,8 @@ export class Game {
 
     if (this.hasSkill('gun_fu')) cd *= 0.75;
     if ((p.statuses.stim || 0) > 0) cd *= 0.8;
-    if ((p.statuses.sandevistan || 0) > 0) cd *= 0.65;
+    if ((p.statuses.sandevistan || 0) > 0 && !(p.statuses.torpor > 0)) cd *= 0.65;
+    cd *= this.getPlayerHeatState(p).cdMult;
     return Math.max(0.11, cd);
   }
 
@@ -4507,7 +5831,6 @@ export class Game {
     if (this.gameOver) return false;
     const p = this.player;
     const sec = this.currentSector;
-    if (sec.safe) return false; // Safe Street Level: no shooting on civic streets!
     if ((p.rtFireCd || 0) > 0 || (p.statuses.empStun || 0) > 0) return false;
 
     const w = p.equipment.ranged;
@@ -4522,6 +5845,8 @@ export class Game {
 
     p.ammo -= cost;
     p.rtFireCd = this.getRealtimeWeaponFireDelay(w);
+    const rtHeat = this.getWeaponHeatCost(w);
+    if (rtHeat > 0) this.addPlayerHeat(rtHeat);
 
     const isAmbush = (p.statuses.cloak || 0) > 0;
     if (isAmbush) p.statuses.cloak = 0;
@@ -4679,13 +6004,12 @@ export class Game {
     if (this.gameOver) return false;
     const p = this.player;
     const sec = this.currentSector;
-    if (sec.safe) return false;
     if ((p.rtMeleeCd || 0) > 0 || (p.statuses.empStun || 0) > 0) return false;
 
     const mainW = this.getPrimaryMeleeWeapon();
-    const sdv = (p.statuses.sandevistan || 0) > 0;
+    const sdv = (p.statuses.sandevistan || 0) > 0 && !(p.statuses.torpor > 0);
     const stim = (p.statuses.stim || 0) > 0;
-    p.rtMeleeCd = Math.max(0.16, 0.32 * (sdv ? 0.65 : 1) * (stim ? 0.8 : 1));
+    p.rtMeleeCd = Math.max(0.16, 0.32 * (sdv ? 0.65 : 1) * (stim ? 0.8 : 1) * this.getPlayerHeatState(p).cdMult);
 
     const angle = Math.atan2(worldY - p.fy, worldX - p.fx);
     p.aimAngle = angle;
@@ -4730,10 +6054,11 @@ export class Game {
       }
     }
 
-    // Cleave every hostile inside 2.0-tile reach & 130° cone!
+    // Cleave every non-ally enemy AND any NPC inside 2.0-tile reach & 130° cone!
     let hitCount = 0;
-    for (const en of sec.enemies.slice()) {
-      if (en.hp <= 0 || en.isAlly || !this.isHostileToPlayer(en)) continue;
+    const cleaveTargets = [...(sec.enemies || []), ...(sec.npcs || [])];
+    for (const en of cleaveTargets) {
+      if (!en || en.dead || (en.hp ?? 1) <= 0 || (en.isAlly && !en.isNpc)) continue;
       const ex = en.fx ?? en.x + 0.5;
       const ey = en.fy ?? en.y + 0.5;
       const dist = Math.hypot(ex - p.fx, ey - p.fy);
@@ -4750,8 +6075,18 @@ export class Game {
 
   resolveRealtimeBulletHit(target, weapon, attacker, fromPlayer, guaranteedCrit = false, knockback = 0, angle = 0, shotDist = 3) {
     const p = this.player;
-    let bonusHit = fromPlayer && this.hasSkill('deadeye') ? 2 : 0;
-    let bonusPV = fromPlayer ? (this.hasSkill('deadeye') ? 1 : 0) + ((p.statuses.stim || 0) > 0 ? 2 : 0) + (guaranteedCrit ? 6 : 0) : 0;
+    const hs = fromPlayer ? this.getPlayerHeatState(p) : null;
+    let traitRangedAcc = 0;
+    if (fromPlayer) {
+      for (const tr of this.getPlayerTraits(p)) {
+        if (tr.effect?.rangedAcc) traitRangedAcc += tr.effect.rangedAcc;
+      }
+      for (const cyb of this.getInstalledCyberDefs(p)) {
+        if (cyb.passive?.accBonus) traitRangedAcc += cyb.passive.accBonus;
+      }
+    }
+    let bonusHit = fromPlayer ? (this.hasSkill('deadeye') ? 2 : 0) + traitRangedAcc - hs.hitPenalty : 0;
+    let bonusPV = fromPlayer ? (this.hasSkill('deadeye') ? 1 : 0) + ((p.statuses.stim || 0) > 0 ? 2 : 0) + (guaranteedCrit ? 6 : 0) + hs.pvBonus : 0;
     let bonusCrit = fromPlayer ? (this.hasSkill('deadeye') ? 15 : 0) + (this.hasCyber('smart_optics') ? 20 : 0) : 0;
     const ignoreDV = fromPlayer && (this.hasCyber('smart_optics') || weapon.smartAuto) ? 0.5 : 0;
 
@@ -4865,11 +6200,25 @@ export class Game {
             break;
           }
         }
+        if (!hit && Array.isArray(sec.npcs)) {
+          for (const npc of sec.npcs.slice()) {
+            if (!npc || npc.dead || (npc.hp ?? 1) <= 0) continue;
+            const nx = npc.fx ?? npc.x + 0.5;
+            const ny = npc.fy ?? npc.y + 0.5;
+            if (Math.hypot(nx - b.x, ny - b.y) <= (b.radius || 0.28) + 0.36) {
+              const wMod = b.damageMult < 1 ? { ...b.weapon, damage: '1d5+1' } : b.weapon;
+              this.resolveRealtimeBulletHit(npc, wMod, p, true, false, b.knockback, bAngle, b.traveled);
+              hit = true;
+              break;
+            }
+          }
+        }
       } else {
         // Enemy bullet hitting player (dodge-dash invulnerability frames let you dash through bullets!)
         if ((p.rtInvuln || 0) <= 0 && Math.hypot(p.fx - b.x, p.fy - b.y) <= 0.42) {
           this.resolveRealtimeBulletHit(p, b.weapon, b.attacker, false, false, b.knockback, bAngle, b.traveled);
           hit = true;
+          if (this.gameOver || this.currentSector !== sec) return;
         }
       }
 
@@ -4885,6 +6234,7 @@ export class Game {
     const edt = dt * enemyScale;
 
     for (const en of sec.enemies.slice()) {
+      if (this.gameOver || this.currentSector !== sec) return;
       if (en.hp <= 0) continue;
       if (!Number.isFinite(en.fx)) en.fx = en.x + 0.5;
       if (!Number.isFinite(en.fy)) en.fy = en.y + 0.5;
@@ -4973,8 +6323,8 @@ export class Game {
       if (canShoot && en.rtAttackCd <= 0) {
         en.rtAttackCd = Math.max(0.75, (en.isBoss ? 0.95 : 1.35) * (100 / (en.quickness || 100)));
         if (en.ai === 'hacker' && target === p && this.rng.chance(0.45)) {
-          this.addPlayerHeat(12);
-          this.addLog(`${en.name} runs OVERHEAT daemon (+12 Heat)!`, 'danger');
+          this.addPlayerHeat(22);
+          this.addLog(`${en.name} runs OVERHEAT daemon (+22 Heat)!`, 'danger');
         }
         this.emit({ type: 'sound', name: this.getRangedSoundName(en.weapon, en) });
         const pellets = en.weapon?.fireMode === 'cone' ? 3 : en.isBoss ? 2 : 1;
@@ -5081,11 +6431,11 @@ export class Game {
       let movedThisFrame = false;
       if ((p.rtDashTimer || 0) > 0) {
         p.rtDashTimer -= dt;
-        const dashSpd = 18.5 * dt;
+        const dashSpd = (p.rtDashBoost ? 28.5 : 18.5) * dt;
         movedThisFrame = this.moveFloatActor(p, p.rtDashDx * dashSpd, p.rtDashDy * dashSpd, 0.26, sec, true);
         if (Math.abs(p.rtDashDx) > 0.05) p.facingX = p.rtDashDx < 0 ? -1 : 1;
         if (Math.random() < 0.45) {
-          this.afterimages.push({ x: p.fx - 0.5, y: p.fy - 0.5, alpha: 0.72, color: '#22d3ee' });
+          this.afterimages.push({ x: p.fx - 0.5, y: p.fy - 0.5, alpha: 0.72, color: p.rtDashBoost ? '#fb923c' : '#22d3ee' });
         }
       } else if (input.moveX || input.moveY) {
         const len = Math.hypot(input.moveX, input.moveY) || 1;
@@ -5115,9 +6465,10 @@ export class Game {
       p.isMoving = false;
     }
 
-    // 3. Real-time bullets & real-time enemies (paused on safe Street Floors & while traveling inside sealed elevator!)
+    // 3. Real-time bullets & real-time enemies (runs on combat floors OR whenever provoked hostiles exist on street level!)
     this.updateRealtimeBullets(dt, enemyScale);
-    if (!sec.safe && (!this.elevatorState || this.elevatorState.phase === 'opening')) {
+    const hasActiveHostiles = sec.enemies?.some((e) => e.hp > 0 && (e.isAlly || this.isHostileToPlayer(e)));
+    if ((!sec.safe || hasActiveHostiles) && (!this.elevatorState || this.elevatorState.phase === 'opening')) {
       this.updateRealtimeEnemies(dt, enemyScale);
     }
 
@@ -5137,19 +6488,35 @@ export class Game {
       npc.fy += (npc.y + 0.5 - npc.fy) * Math.min(1, dt * 8);
     }
 
-    // 6. 1.0-Second RPG Heartbeat (Heat cooling, RAM/Shield regen, Status DoTs, Cooldowns, City Clock!)
+    // 5b. Continuous 60 FPS Cyberware Heat Draw & Thermal Dissipation (e.g. Sandevistan +20/s, Berserk +16/s!)
+    let activeHeatPerSec = 0;
+    if ((p.statuses.sandevistan || 0) > 0) activeHeatPerSec += 20;
+    if ((p.statuses.berserk || 0) > 0) activeHeatPerSec += 16;
+    if ((p.statuses.cloak || 0) > 0) activeHeatPerSec += 10;
+    if (!sec.safe && this.hasCyber('biomonitor') && p.hp <= p.maxHp * 0.5) activeHeatPerSec += 6;
+    if (activeHeatPerSec > 0) {
+      this.addPlayerHeat(activeHeatPerSec * dt);
+      if (this.gameOver) return true;
+    }
+    if (p.heat > 0) {
+      const coolPerSec = this.getPlayerHeatCoolRate(p, true);
+      p.heat = Math.max(0, p.heat - coolPerSec * dt);
+    }
+
+    // 6. 1.0-Second RPG Heartbeat (RAM/Shield regen, Status DoTs, Cooldowns, City Clock!)
     this.rtTickAccum = Math.min(2.0, (this.rtTickAccum || 0) + dt);
     let ticked = false;
     if (this.rtTickAccum >= 1.0) {
       this.rtTickAccum -= 1.0;
       this.turn++;
       this.cityMinutes += 1;
-      this.onPlayerTurnEnd();
+      this.onPlayerTurnEnd({ fromRealtime: true });
       // Tick enemy DoTs & shield regen
       for (const en of sec.enemies.slice()) {
         if (en.hp <= 0) continue;
         if (en.statuses?.bleed > 0) {
           en.statuses.bleed--;
+          this.spawnGoreSplatter(en.x, en.y, { intensity: 'drip', isRobotic: !!en.isRobotic, fx: en.fx, fy: en.fy });
           this.applyDirectDamage(en, 3, 'monomolecular', 'Bleed');
         }
         if (en.hp > 0 && en.statuses?.burn > 0) {
@@ -5158,6 +6525,12 @@ export class Game {
         }
         if (en.hp > 0 && en.statuses?.empStun > 0) {
           en.statuses.empStun--;
+        }
+        if (en.hp > 0 && en.statuses?.blind > 0) {
+          en.statuses.blind--;
+        }
+        if (en.hp > 0 && en.statuses?.marked > 0) {
+          en.statuses.marked--;
         }
         if (en.hp > 0 && en.maxShield > 0) {
           if (en.shieldDelay > 0) en.shieldDelay--;
@@ -5197,6 +6570,8 @@ export class Game {
       buildingBribed: this.buildingBribed || {},
       gameOver: this.gameOver,
       victory: this.victory,
+      deathCause: this.deathCause,
+      deathDetail: this.deathDetail,
       currentWx: this.currentWx,
       currentWy: this.currentWy,
       currentDepth: this.currentDepth,
@@ -5231,6 +6606,8 @@ export class Game {
     g.buildingBribed = data.buildingBribed || {};
     g.gameOver = !!data.gameOver;
     g.victory = !!data.victory;
+    g.deathCause = data.deathCause || null;
+    g.deathDetail = data.deathDetail || null;
     g.currentWx = data.currentWx;
     g.currentWy = data.currentWy;
     g.currentDepth = data.currentDepth;
@@ -5271,6 +6648,7 @@ export class Game {
         explored: new Uint8Array(s.explored),
         visible: new Uint8Array(s.visible),
         fireTurns: new Uint8Array(s.fireTurns),
+        gore: Array.isArray(s.gore) ? s.gore : [],
         enemies: restoredEnemies,
         npcs: restoredNpcs,
       };
@@ -5278,6 +6656,8 @@ export class Game {
 
     if (!g.player.statuses) g.player.statuses = {};
     if (!g.player.cooldowns) g.player.cooldowns = {};
+    g.player.traits = resolveTraitIds(g.player.traits || (g.player.perkId ? [g.player.perkId] : []));
+    g.player.cybernetics = normalizeCybernetics(g.player.cybernetics);
     if (!Number.isFinite(g.player.x)) g.player.x = 27;
     if (!Number.isFinite(g.player.y)) g.player.y = 18;
     if (!Number.isFinite(g.player.fx)) g.player.fx = g.player.x + 0.5;

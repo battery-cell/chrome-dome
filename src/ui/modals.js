@@ -1,8 +1,17 @@
 // Completely Redesigned, Ultra-Readable Modals with Grid Sprite Inventory & Drag-and-Drop Chrome Workstation
 
-import { CYBERNETICS, CYBERNETIC_SPECS, CYBER_SLOTS } from '../data/cybernetics.js';
+import { CYBERNETICS, CYBERNETIC_SPECS, CYBER_SLOTS, TOTAL_CYBER_SLOTS, normalizeCybernetics, getInstalledCyberIds, parseCyberSlotRef } from '../data/cybernetics.js';
 import { WEAPON_MODS, RARITIES, getItemGridDims } from '../data/items.js';
-import { ARCHETYPES, PERKS, SKILLS } from '../data/classes.js';
+import {
+  ARCHETYPES,
+  PERKS,
+  SKILLS,
+  TRAIT_POINT_BUDGET,
+  MAX_DEFECTS,
+  getTraitById,
+  getTraitBuildSummary,
+  areTraitsConflicting,
+} from '../data/classes.js';
 import { FACTIONS, getStandingLabel } from '../data/factions.js';
 import { BIOMES, WORLD_WIDTH, WORLD_HEIGHT, getBuildingProfile } from '../data/world.js';
 import { NPC_DEFINITIONS, getNpcById, getNpcScheduleEntry, getGuardProfile } from '../data/npcs.js';
@@ -147,15 +156,32 @@ export class ModalManager {
     `;
   }
 
+  formatCyberThermalBadge(def) {
+    if (!def) return '';
+    if (def.passive?.heatCool) return `-${def.passive.heatCool}H/s`;
+    if (def.id === 'sandevistan') return '+20H/s';
+    if (def.id === 'mantis_blades') return '+5H/hit';
+    if (def.id === 'thruster_legs') return '+20H/dash';
+    if (def.id === 'optical_cloak') return '+10H/s';
+    if (def.id === 'spider_rig') return '+5H/hit';
+    if (def.id === 'smart_optics') return '+4H/shot';
+    if (def.id === 'reactive_shield') return '+4H/blk';
+    if (def.id === 'biomonitor') return '+6H/s';
+    if (def.id === 'plasma_vent') return 'VENT';
+    const ab = def.abilities?.[0];
+    return ab?.heatCost ? `+${ab.heatCost}H` : '0H';
+  }
+
   buildChromeTooltipHTML(def, hintText = '') {
     const spec = CYBERNETIC_SPECS[def.id] || {};
+    const thermBadge = this.formatCyberThermalBadge(def);
     return `
       <div class="tt-head">
         <div class="sprite-badge-wrap sprite-badge-lg" style="border-color:${def.color}">${this.spriteImgHTML(def.id, 40)}</div>
         <div>
           <div class="tt-title" style="color:${def.color}">${def.name}</div>
           <div class="tt-sub">${spec.mfr || 'BLACK-MARKET'} • ${spec.serial || `T${def.tier}`}</div>
-          <div class="tt-sub">${def.slot.toUpperCase()} SOCKET • LIC ${def.licenseCost} • ${spec.grade || def.archetype}</div>
+          <div class="tt-sub">${def.slot.toUpperCase()} SOCKET • ${thermBadge} • ${spec.grade || def.archetype}</div>
         </div>
       </div>
       ${spec.material ? `<div class="tt-spec-strip"><span>MAT: ${spec.material}</span><span>BUS: ${spec.iface}</span></div>` : ''}
@@ -183,50 +209,140 @@ export class ModalManager {
     if (btn) btn.addEventListener('click', () => this.close());
   }
 
-  // === 1. CHARACTER CREATION (Clean Split View with Live Build Preview) ===
+  // === 1. CHARACTER CREATION (Qud-Style Point-Buy Traits & Defects + Live Build Preview) ===
   renderCharCreate() {
     const state = this.charDraft || {
       name: 'V-RUNNER',
       archetypeId: 'samurai',
-      perkId: 'chrome_junkie',
+      traitIds: ['chrome_affinity', 'night_optics'],
       mode: 'roleplay',
     };
+    if (!Array.isArray(state.traitIds)) state.traitIds = [];
     this.charDraft = state;
 
     const arch = ARCHETYPES.find((a) => a.id === state.archetypeId) || ARCHETYPES[0];
-    const perk = PERKS.find((p) => p.id === state.perkId) || PERKS[0];
+    const build = getTraitBuildSummary(state.traitIds);
+    state.traitIds = build.traitIds;
     const startCyb = CYBERNETICS[arch.startCybernetic];
     const hasSave = this.ctrl.hasSavedGame();
 
+    // Compute live preview totals from archetype + all selected Qud traits/defects
+    const previewStats = { ...arch.stats };
+    const statDeltas = { STR: 0, AGI: 0, TOU: 0, INT: 0, WIL: 0, EGO: 0 };
+    let bonusEddies = 0;
+    let bonusAmmo = 0;
+    let bonusHeatCool = 0;
+    let bonusMaxHeat = 0;
+    let bonusAv = 0;
+    let bonusDv = 0;
+    let bonusQn = 0;
+    let bonusFov = 0;
+    for (const tr of build.traits) {
+      const eff = tr.effect || {};
+      if (eff.stats) {
+        for (const [k, v] of Object.entries(eff.stats)) {
+          previewStats[k] = (previewStats[k] || 14) + v;
+          statDeltas[k] = (statDeltas[k] || 0) + v;
+        }
+      }
+      if (eff.eddies) bonusEddies += eff.eddies;
+      if (eff.ammo) bonusAmmo += eff.ammo;
+      if (eff.heatCool) bonusHeatCool += eff.heatCool;
+      if (eff.maxHeat) bonusMaxHeat += eff.maxHeat;
+      if (eff.av) bonusAv += eff.av;
+      if (eff.dv) bonusDv += eff.dv;
+      if (eff.quickness) bonusQn += eff.quickness;
+      if (eff.fovBonus) bonusFov += eff.fovBonus;
+    }
+    const baseCool = Math.max(1, 2 + bonusHeatCool);
+    const wilMod = Math.floor((previewStats.WIL - 10) / 2);
+    const previewMaxHeat = Math.max(60, 100 + bonusMaxHeat + Math.max(0, wilMod * 5));
+
     const archList = ARCHETYPES.map((a) => `
-      <div class="card selectable ${state.archetypeId === a.id ? 'selected' : ''}" data-pick-arch="${a.id}" style="padding:11px 13px;margin-bottom:8px">
-        <div class="space-between">
-          <strong style="color:${a.color};font-size:15px">${a.name}</strong>
-          <span class="mono small" style="color:var(--amber)">License ${a.startLicense}</span>
+      <div class="card selectable ${state.archetypeId === a.id ? 'selected' : ''}" data-pick-arch="${a.id}" style="padding:8px 10px">
+        <div class="space-between" style="gap:6px">
+          <strong style="color:${a.color};font-size:13.5px">${a.name}</strong>
+          <span class="mono small" style="color:var(--cyan);font-size:11px">${CYBERNETICS[a.startCybernetic]?.name.split(' ')[0] || 'Chrome'}</span>
         </div>
-        <div class="small soft" style="margin-top:3px">${a.tagline}</div>
+        <div class="small soft" style="margin-top:3px;font-size:11.5px;line-height:1.35">${a.tagline}</div>
       </div>
     `).join('');
 
-    const perkList = PERKS.map((pk) => `
-      <button class="btn ${state.perkId === pk.id ? 'amber' : ''}" data-pick-perk="${pk.id}" style="text-align:left;padding:8px 11px;justify-content:flex-start">
-        ${pk.name}
-      </button>
-    `).join('');
+    const positiveTraits = PERKS.filter((t) => t.kind !== 'defect');
+    const defectTraits = PERKS.filter((t) => t.kind === 'defect');
+
+    const renderTraitCard = (tr) => {
+      const selected = state.traitIds.includes(tr.id);
+      const isDefect = tr.kind === 'defect';
+      const conflictWith = !selected
+        ? state.traitIds.find((oid) => areTraitsConflicting(oid, tr.id))
+        : null;
+      const tooExpensive = !selected && !isDefect && tr.cost > build.remaining;
+      const maxDefectsHit = !selected && isDefect && build.defectCount >= MAX_DEFECTS;
+      const cantRemoveDefect = selected && isDefect && build.remaining + tr.cost < 0;
+      const disabled = !!conflictWith || tooExpensive || maxDefectsHit || cantRemoveDefect;
+
+      const costLabel = isDefect ? `+${Math.abs(tr.cost)} PT` : `-${tr.cost} PT`;
+      const conflictName = conflictWith ? getTraitById(conflictWith)?.name : null;
+      const stateNote = conflictName
+        ? `Conflicts with ${conflictName}`
+        : cantRemoveDefect
+          ? 'Unselect a trait first to remove this defect'
+          : maxDefectsHit
+            ? `Max ${MAX_DEFECTS} defects`
+            : tooExpensive
+              ? 'Not enough points (take a Defect!)'
+              : '';
+
+      return `
+        <button class="qud-trait-card ${selected ? (isDefect ? 'selected-defect' : 'selected-trait') : ''} ${isDefect ? 'is-defect' : ''}"
+          data-toggle-trait="${tr.id}" ${disabled ? 'disabled' : ''} title="${stateNote || tr.desc}">
+          <div class="space-between" style="gap:6px;width:100%">
+            <span class="qud-trait-name">${tr.name}</span>
+            <span class="qud-trait-cost ${isDefect ? 'defect-cost' : 'trait-cost'}">${costLabel}</span>
+          </div>
+          <div class="qud-trait-desc">${tr.desc}</div>
+          ${stateNote ? `<div class="qud-trait-warn">${stateNote}</div>` : ''}
+        </button>
+      `;
+    };
+
+    const activePillsHTML = build.traits.length
+      ? build.traits
+          .map((t) => `<span class="qud-pill ${t.kind === 'defect' ? 'defect' : 'trait'}">${t.name} (${t.kind === 'defect' ? `+${Math.abs(t.cost)}` : `-${t.cost}`})</span>`)
+          .join('')
+      : '<span class="small muted">None selected — Baseline Human (2/s cool, 0 flaws)</span>';
 
     this.shell(
-      'CHROME // SPRAWL — NEW RUNNER',
+      'CHROME // SPRAWL — NEW RUNNER (QUD GENOTYPE BUILDER)',
       `
       <div class="split-60-40">
-        <div>
-          <div class="section-label">1. Select Archetype</div>
-          ${archList}
+        <div style="display:flex;flex-direction:column;gap:12px">
+          <div>
+            <div class="section-label">1. Calling / Archetype</div>
+            <div class="qud-arch-grid">${archList}</div>
+          </div>
 
-          <div class="section-label" style="margin-top:14px">2. Background Perk</div>
-          <div class="flex-gap" style="margin-bottom:8px">${perkList}</div>
-          <div class="card" style="padding:10px 12px;border-color:rgba(251,191,36,0.4)">
-            <strong style="color:var(--amber)">${perk.name}:</strong>
-            <span class="soft">${perk.desc}</span>
+          <div>
+            <div class="space-between" style="margin-bottom:6px;flex-wrap:wrap;gap:6px">
+              <div class="section-label" style="margin:0">2. Bio-Traits & Defects (Point-Buy)</div>
+              <div class="flex-gap" style="gap:6px">
+                <span class="qud-budget-badge ${build.remaining < 0 ? 'over' : build.remaining === 0 ? 'exact' : ''}">
+                  POINTS: <strong>${build.remaining}</strong> / ${TRAIT_POINT_BUDGET}
+                </span>
+                <span class="qud-budget-badge defect-count">
+                  DEFECTS: <strong>${build.defectCount}</strong> / ${MAX_DEFECTS}
+                </span>
+                <button class="btn" id="cc-rand-traits" style="padding:4px 8px;font-size:11.5px">🎲 Random</button>
+                <button class="btn" id="cc-clear-traits" style="padding:4px 8px;font-size:11.5px">✕ Clear</button>
+              </div>
+            </div>
+
+            <div class="small muted" style="margin-bottom:6px">Positive Bio-Augments & Neural Quirks (spend points):</div>
+            <div class="qud-trait-grid">${positiveTraits.map(renderTraitCard).join('')}</div>
+
+            <div class="small" style="color:var(--rose);font-weight:700;margin:10px 0 6px">Hardware Defects & Flaws (grant extra points, max ${MAX_DEFECTS}):</div>
+            <div class="qud-trait-grid">${defectTraits.map(renderTraitCard).join('')}</div>
           </div>
         </div>
 
@@ -237,28 +353,37 @@ export class ModalManager {
               <div class="sprite-badge-wrap" style="border-color:${startCyb.color}">${this.spriteImgHTML(startCyb.id, 32)}</div>
               <div style="font-size:15px;font-weight:800;color:${startCyb.color}">
                 ${startCyb.name}
-                <div class="small muted" style="font-weight:600">${startCyb.slot.toUpperCase()} IMPLANT • LIC ${startCyb.licenseCost}</div>
+                <div class="small muted" style="font-weight:600">${startCyb.slot.toUpperCase()} IMPLANT • ${this.formatCyberThermalBadge(startCyb)}</div>
               </div>
             </div>
-            <div class="soft" style="margin-bottom:10px;line-height:1.55">
-              ${startCyb.mechanics.map((m) => `<div style="margin-bottom:4px">• ${m}</div>`).join('')}
+            <div class="soft" style="margin-bottom:10px;line-height:1.45;font-size:12.5px">
+              ${startCyb.mechanics.map((m) => `<div style="margin-bottom:3px">• ${m}</div>`).join('')}
             </div>
 
-            <div class="section-label" style="margin-top:10px">Starting Attributes</div>
-            <div class="currency-strip" style="grid-template-columns:repeat(6,1fr);margin-bottom:12px">
+            <div class="section-label" style="margin-top:8px">Starting Attributes</div>
+            <div class="currency-strip" style="grid-template-columns:repeat(6,1fr);margin-bottom:10px">
               ${['STR', 'AGI', 'TOU', 'INT', 'WIL', 'EGO']
                 .map((k) => {
-                  const v = arch.stats[k] + (perk.effect.stats?.[k] || 0);
-                  return `<div class="cur-box"><div class="c-lbl">${k}</div><div class="c-val">${v}</div></div>`;
+                  const v = previewStats[k];
+                  const d = statDeltas[k];
+                  const dTxt = d > 0 ? `<span style="color:var(--green);font-size:10px">+${d}</span>` : d < 0 ? `<span style="color:var(--rose);font-size:10px">${d}</span>` : '';
+                  return `<div class="cur-box"><div class="c-lbl">${k}</div><div class="c-val">${v}${dTxt}</div></div>`;
                 })
                 .join('')}
             </div>
 
-            <div class="small soft">
-              <strong>License Cap:</strong> <span class="mono" style="color:var(--amber)">${arch.startLicense + (perk.effect.license || 0)}</span> •
-              <strong>Eddies:</strong> <span class="mono" style="color:var(--green)">${75 + (perk.effect.eddies || 0)}€$</span> •
-              <strong>Bonus:</strong> +1 Free Uninstalled Implant in Case!
+            <div class="qud-preview-stats">
+              <div><span>BASE COOL</span><strong style="color:${baseCool <= 1 ? 'var(--rose)' : 'var(--sky)'}">-${baseCool}/s</strong></div>
+              <div><span>MAX HEAT</span><strong style="color:var(--amber)">${previewMaxHeat}</strong></div>
+              <div><span>EDDIES</span><strong style="color:var(--green)">${Math.max(0, 75 + bonusEddies)}€$</strong></div>
+              <div><span>CELLS</span><strong style="color:var(--cyan)">${Math.max(0, 32 + bonusAmmo)}</strong></div>
+              <div><span>QN</span><strong style="color:var(--purple)">${100 + bonusQn}</strong></div>
+              <div><span>VISION</span><strong style="color:#e2e8f0">${Math.max(4, 10 + bonusFov)}</strong></div>
             </div>
+            ${bonusAv || bonusDv ? `<div class="small soft" style="margin-top:6px">Trait Armor Modifiers: ${bonusAv ? `<strong style="color:${bonusAv > 0 ? 'var(--green)' : 'var(--rose)'}">${bonusAv > 0 ? '+' : ''}${bonusAv} AV</strong> ` : ''}${bonusDv ? `<strong style="color:${bonusDv > 0 ? 'var(--green)' : 'var(--rose)'}">${bonusDv > 0 ? '+' : ''}${bonusDv} DV</strong>` : ''}</div>` : ''}
+
+            <div class="section-label" style="margin-top:10px">Active Traits & Defects</div>
+            <div class="qud-pill-list">${activePillsHTML}</div>
           </div>
 
           <div class="card">
@@ -272,7 +397,7 @@ export class ModalManager {
               <button class="btn ${state.mode === 'classic' ? 'pink' : ''}" data-pick-mode="classic">Classic (Permadeath)</button>
             </div>
             <div class="flex-gap">
-              <button class="btn primary" id="cc-start" style="flex:1">JACK IN & DEPLOY ▶</button>
+              <button class="btn primary" id="cc-start" style="flex:1" ${build.valid ? '' : 'disabled'}>JACK IN & DEPLOY ▶</button>
               ${hasSave ? `<button class="btn amber" id="cc-continue">Continue Save</button>` : ''}
             </div>
           </div>
@@ -291,12 +416,52 @@ export class ModalManager {
         this.renderCharCreate();
       })
     );
-    this.box.querySelectorAll('[data-pick-perk]').forEach((el) =>
+    this.box.querySelectorAll('[data-toggle-trait]').forEach((el) =>
       el.addEventListener('click', () => {
-        state.perkId = el.dataset.pickPerk;
+        const tid = el.dataset.toggleTrait;
+        const tr = getTraitById(tid);
+        if (!tr) return;
+        const idx = state.traitIds.indexOf(tid);
+        if (idx !== -1) {
+          // Only allow removing a defect if budget stays >= 0
+          if (tr.kind === 'defect' && build.remaining + tr.cost < 0) return;
+          state.traitIds.splice(idx, 1);
+        } else {
+          if (state.traitIds.some((oid) => areTraitsConflicting(oid, tid))) return;
+          if (tr.kind === 'defect') {
+            if (build.defectCount >= MAX_DEFECTS) return;
+          } else if (tr.cost > build.remaining) {
+            return;
+          }
+          state.traitIds.push(tid);
+        }
         this.renderCharCreate();
       })
     );
+    document.getElementById('cc-clear-traits')?.addEventListener('click', () => {
+      state.traitIds = [];
+      this.renderCharCreate();
+    });
+    document.getElementById('cc-rand-traits')?.addEventListener('click', () => {
+      // Qud-style random genotype generator: 0–1 defects + fill remaining points with random non-conflicting traits!
+      const picked = [];
+      const shuffledDefects = [...defectTraits].sort(() => Math.random() - 0.5);
+      const wantDefects = Math.random() < 0.65 ? 1 : 0;
+      let pts = TRAIT_POINT_BUDGET;
+      for (let i = 0; i < wantDefects && i < shuffledDefects.length; i++) {
+        picked.push(shuffledDefects[i].id);
+        pts -= shuffledDefects[i].cost;
+      }
+      const shuffledPos = [...positiveTraits].sort(() => Math.random() - 0.5);
+      for (const tr of shuffledPos) {
+        if (tr.cost <= pts && !picked.some((oid) => areTraitsConflicting(oid, tr.id))) {
+          picked.push(tr.id);
+          pts -= tr.cost;
+        }
+      }
+      state.traitIds = picked;
+      this.renderCharCreate();
+    });
     this.box.querySelectorAll('[data-pick-mode]').forEach((el) =>
       el.addEventListener('click', () => {
         state.mode = el.dataset.pickMode;
@@ -304,6 +469,7 @@ export class ModalManager {
       })
     );
     document.getElementById('cc-start')?.addEventListener('click', () => {
+      if (!getTraitBuildSummary(state.traitIds).valid) return;
       this.ctrl.startNewGame(state);
       this.close();
     });
@@ -937,12 +1103,14 @@ export class ModalManager {
     );
   }
 
-  // Compute projected stat deltas if candidateDef were installed into its slot
+  // Compute projected stat deltas if candidateDef were installed into an open (or first) slot
   computeChromeStatDeltas(game, candidateDef) {
     if (!candidateDef) return [];
     const p = game.player;
-    const currentId = p.cybernetics[candidateDef.slot];
-    if (currentId === candidateDef.id) return [];
+    const regionSlots = normalizeCybernetics(p.cybernetics)[candidateDef.slot] || [];
+    const hasOpen = regionSlots.some((cid) => !cid);
+    const currentId = hasOpen ? null : regionSlots[0];
+    if (!candidateDef.stackable && currentId === candidateDef.id) return [];
     const curDef = currentId ? CYBERNETICS[currentId] : null;
 
     const deltas = [];
@@ -966,19 +1134,11 @@ export class ModalManager {
     addDelta('SHD', np.maxShield, op.maxShield);
     addDelta('RAM', np.maxRam, op.maxRam);
     addDelta('HEAT CAP', np.maxHeat, op.maxHeat);
+    addDelta('COOL/s', np.heatCool, op.heatCool, 'var(--sky)', 'var(--rose)');
     addDelta('MS', np.moveSpeed, op.moveSpeed);
     addDelta('FOV', np.fovBonus, op.fovBonus);
     for (const sk of ['STR', 'AGI', 'TOU', 'INT', 'WIL', 'EGO']) {
       addDelta(sk, np.stats?.[sk], op.stats?.[sk]);
-    }
-    const licDiff = candidateDef.licenseCost - (curDef ? curDef.licenseCost : 0);
-    if (licDiff !== 0) {
-      deltas.push({
-        label: 'LIC',
-        diff: licDiff,
-        text: `${licDiff > 0 ? '+' : ''}${licDiff} LIC`,
-        color: licDiff > 0 ? 'var(--amber)' : 'var(--green)',
-      });
     }
     return deltas;
   }
@@ -998,13 +1158,19 @@ export class ModalManager {
 
     const canInstall = game.canInstallCyberneticsHere();
     const portraitMode = ripperOpenHere || game.currentSector.safe ? 'clinic' : game.hasCyber('autodoc_rig') ? 'autodoc' : 'offline';
-    const licUsed = game.getLicenseUsed();
-    const licCap = game.getLicenseCap();
+    p.cybernetics = normalizeCybernetics(p.cybernetics);
+    const coolRate = game.getPlayerHeatCoolRate ? game.getPlayerHeatCoolRate() : 2;
     const backpackCybs = p.inventory.filter((i) => i.kind === 'cybernetic');
-    const installedCount = Object.values(p.cybernetics).filter(Boolean).length;
+    const installedCount = getInstalledCyberIds(p.cybernetics).length;
+
+    const getCyberAtSlotKey = (slotKey) => {
+      const parsed = parseCyberSlotRef(slotKey);
+      if (!parsed || parsed.index === null) return null;
+      return p.cybernetics[parsed.region]?.[parsed.index] || null;
+    };
 
     const tabsHTML = `
-      <button class="tab-btn ${this.cyberTab === 'rig' ? 'active' : ''}" data-cyb-tab="rig">⛨ SURGICAL BAY & CRYO-TRAY (${installedCount}/6 WIRED • ${backpackCybs.length} STORED)</button>
+      <button class="tab-btn ${this.cyberTab === 'rig' ? 'active' : ''}" data-cyb-tab="rig">⛨ SURGICAL BAY & CRYO-TRAY (${installedCount}/${TOTAL_CYBER_SLOTS} WIRED • ${backpackCybs.length} STORED)</button>
       <button class="tab-btn ${this.cyberTab === 'catalog' ? 'active' : ''}" data-cyb-tab="catalog">◈ ${(ripperDef?.name || 'DOC VEX').toUpperCase()} STOCK (${vendorStock.length} SPECIALTY IMPLANTS)</button>
     `;
 
@@ -1016,7 +1182,7 @@ export class ModalManager {
     let selCatalogItem = null;
 
     if (this.selectedChromeRef?.source === 'slot') {
-      const cid = p.cybernetics[this.selectedChromeRef.slot];
+      const cid = getCyberAtSlotKey(this.selectedChromeRef.slot);
       if (cid && CYBERNETICS[cid]) {
         selDef = CYBERNETICS[cid];
         selInstalledSlot = this.selectedChromeRef.slot;
@@ -1040,11 +1206,15 @@ export class ModalManager {
         selDef = CYBERNETICS[selItem.cyberId];
         this.selectedChromeRef = { source: 'inv', uid: selItem.uid };
       } else {
-        const firstSlot = CYBER_SLOTS.find((s) => p.cybernetics[s.id]);
-        if (firstSlot) {
-          selDef = CYBERNETICS[p.cybernetics[firstSlot.id]];
-          selInstalledSlot = firstSlot.id;
-          this.selectedChromeRef = { source: 'slot', slot: firstSlot.id };
+        for (const s of CYBER_SLOTS) {
+          const idx = (p.cybernetics[s.id] || []).findIndex(Boolean);
+          if (idx !== -1) {
+            const sk = `${s.id}:${idx}`;
+            selDef = CYBERNETICS[p.cybernetics[s.id][idx]];
+            selInstalledSlot = sk;
+            this.selectedChromeRef = { source: 'slot', slot: sk };
+            break;
+          }
         }
       }
     }
@@ -1076,12 +1246,11 @@ export class ModalManager {
       }
     }
 
-    // License visual industrial LED meter
-    const pipTotal = Math.max(licCap, licUsed, 8);
-    let licPipsHTML = '';
-    for (let i = 0; i < Math.min(pipTotal, 14); i++) {
-      const stateClass = i < licUsed ? 'used' : i < licCap ? 'open' : 'locked';
-      licPipsHTML += `<span class="lic-pip ${stateClass}"></span>`;
+    // Thermal Cooling & Multi-Socket Industrial LED Meter (replaces old License Cap!)
+    let slotPipsHTML = '';
+    for (let i = 0; i < TOTAL_CYBER_SLOTS; i++) {
+      const stateClass = i < installedCount ? 'used' : 'open';
+      slotPipsHTML += `<span class="lic-pip ${stateClass}"></span>`;
     }
 
     const statusBadgeClass = portraitMode === 'clinic' ? 'online' : portraitMode === 'autodoc' ? 'autodoc' : 'offline';
@@ -1092,7 +1261,7 @@ export class ModalManager {
         ? '● FIELD AUTO-DOC ACTIVE'
         : '▲ FIELD LOCK (RUST MARKET)';
 
-    // Top Industrial Ripperdoc Console Header (Doc Vex Portrait + Speech + Biometrics + License Bus)
+    // Top Industrial Ripperdoc Console Header (Doc Vex Portrait + Speech + Biometrics + Thermal Cooling Bus)
     let bodyHTML = `
       <div class="ripper-console-bar">
         <div class="doc-monitor-frame ${statusBadgeClass}">
@@ -1112,19 +1281,20 @@ export class ModalManager {
             <span class="bio-chip"><span>QN</span><strong style="color:var(--cyan)">${game.getPlayerQuickness()}</strong></span>
             <span class="bio-chip"><span>SHD</span><strong style="color:var(--sky)">${p.maxShield}</strong></span>
             <span class="bio-chip"><span>RAM</span><strong style="color:var(--green)">${p.maxRam}</strong></span>
+            <span class="bio-chip"><span>COOL</span><strong style="color:var(--sky)">-${coolRate}/s</strong></span>
             <span class="bio-chip"><span>HEAT</span><strong style="color:var(--amber)">${p.maxHeat}</strong></span>
           </div>
         </div>
 
         <div class="ripper-power-bay">
           <div class="power-bay-row">
-            <span class="power-bay-lbl">NEURAL LICENSE BUS</span>
-            <span class="mono" style="font-size:15px;font-weight:800;color:${licUsed >= licCap ? 'var(--rose)' : 'var(--amber)'}">${licUsed} / ${licCap}</span>
+            <span class="power-bay-lbl">MULTI-BAY SOCKETS</span>
+            <span class="mono" style="font-size:15px;font-weight:800;color:var(--cyan)">${installedCount} / ${TOTAL_CYBER_SLOTS}</span>
           </div>
-          <div class="license-meter">${licPipsHTML}</div>
+          <div class="license-meter">${slotPipsHTML}</div>
           <div class="power-bay-currencies">
+            <div class="pb-cur"><span>COOLING</span><strong style="color:var(--sky)">-${coolRate}/s</strong></div>
             <div class="pb-cur"><span>EDDIES</span><strong style="color:var(--green)">${p.eddies}€$</strong></div>
-            <div class="pb-cur"><span>BITS</span><strong style="color:var(--purple)">${p.bits}</strong></div>
           </div>
         </div>
       </div>
@@ -1153,46 +1323,60 @@ export class ModalManager {
       if (bodyProfile.hasCyberdeck) modTags.push({ t: 'CYBERDECK', c: '#34d399' });
       if (bodyProfile.hasAutodoc) modTags.push({ t: 'AUTO-DOC', c: '#34d399' });
       if (bodyProfile.hasChronoTether) modTags.push({ t: 'CHRONO-LOOP', c: '#c084fc' });
-      if (bodyProfile.hasThrusterLegs) modTags.push({ t: 'JUMP-JETS', c: '#fb923c' });
+      if (bodyProfile.hasThrusterLegs) modTags.push({ t: 'THRUST ANKLES', c: '#fb923c' });
+      if (bodyProfile.hasInternalCoolant) modTags.push({ t: 'CRYO COOLANT', c: '#38bdf8' });
       if (modTags.length === 0) modTags.push({ t: 'BASELINE HUMAN FRAME', c: '#94a3b8' });
 
       const slotCodes = {
-        head: 'S-01 // NEURAL',
-        face: 'S-02 // OPTICS',
-        torso: 'S-03 // CORE',
-        back: 'S-04 // SPINE',
-        arms: 'S-05 // LIMBS',
-        legs: 'S-06 // DRIVE',
+        soul: 'SOUL',
+        head: 'HEAD',
+        spine: 'SPINE',
+        dermal: 'DERMAL',
+        skeletal: 'SKELETAL',
+        hands: 'HANDS',
+        legs: 'LEGS',
       };
 
-      const renderSocketPod = (slotId) => {
-        const cid = p.cybernetics[slotId];
-        const def = cid ? CYBERNETICS[cid] : null;
-        const spec = def ? CYBERNETIC_SPECS[def.id] : null;
-        const isSel = this.selectedChromeRef?.source === 'slot' && this.selectedChromeRef.slot === slotId;
+      const renderSocketPod = (regionId) => {
+        const regionSlots = p.cybernetics[regionId] || [null, null];
+        const filled = regionSlots.filter(Boolean).length;
+        const podsHTML = regionSlots
+          .map((cid, idx) => {
+            const slotKey = `${regionId}:${idx}`;
+            const def = cid ? CYBERNETICS[cid] : null;
+            const isSel = this.selectedChromeRef?.source === 'slot' && this.selectedChromeRef.slot === slotKey;
+            const badgeTxt = def ? this.formatCyberThermalBadge(def) : 'OPEN';
+            return `
+              <div class="chrome-socket-pod compact ${def ? 'installed' : 'empty'} ${isSel ? 'selected' : ''}"
+                   data-chrome-slot="${slotKey}"
+                   data-chrome-region="${regionId}"
+                   ${def && canInstall ? 'draggable="true"' : ''}
+                   style="${def ? `--pod-accent:${def.color};border-color:${def.color}` : ''}">
+                <div class="chrome-socket-body">
+                  <div class="chrome-socket-icon ${def ? 'has-chrome' : ''}" style="${def ? `border-color:${def.color}` : ''}">
+                    ${def ? this.spriteImgHTML(def.id, 30) : `<span class="muted small" style="opacity:0.35;font-size:15px">+</span>`}
+                  </div>
+                  <div class="chrome-socket-info">
+                    <div class="chrome-socket-name">
+                      ${def ? `<span style="color:${def.color}">${def.name.split(' (')[0]}</span>` : `<span class="muted small">Bay #${idx + 1}</span>`}
+                    </div>
+                    <div class="chrome-socket-sub mono" style="color:${def?.passive?.heatCool ? 'var(--sky)' : def ? 'var(--amber)' : 'var(--muted)'}">
+                      ${badgeTxt}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            `;
+          })
+          .join('');
+
         return `
-          <div class="chrome-socket-pod ${def ? 'installed' : 'empty'} ${isSel ? 'selected' : ''}"
-               data-chrome-slot="${slotId}"
-               ${def && canInstall ? 'draggable="true"' : ''}
-               style="${def ? `--pod-accent:${def.color};border-color:${def.color}` : ''}">
-            <div class="chrome-socket-top">
-              <span class="socket-led ${def ? 'lit' : ''}" style="${def ? `background:${def.color};box-shadow:0 0 6px ${def.color}` : ''}"></span>
-              <span class="socket-code">${slotCodes[slotId]}</span>
-              ${def ? `<span class="socket-lic mono">L${def.licenseCost}</span>` : `<span class="muted mono" style="font-size:9px">OPEN</span>`}
+          <div class="chrome-region-group">
+            <div class="chrome-region-head">
+              <span class="socket-code">${slotCodes[regionId]}</span>
+              <span class="mono" style="font-size:9.5px;color:${filled > 0 ? 'var(--cyan)' : 'var(--muted)'}">${filled}/${regionSlots.length}</span>
             </div>
-            <div class="chrome-socket-body">
-              <div class="chrome-socket-icon ${def ? 'has-chrome' : ''}" style="${def ? `border-color:${def.color}` : ''}">
-                ${def ? this.spriteImgHTML(def.id, 44) : `<span class="muted small" style="opacity:0.35;font-size:18px">+</span>`}
-              </div>
-              <div class="chrome-socket-info">
-                <div class="chrome-socket-name">
-                  ${def ? `<span style="color:${def.color}">${def.name.split(' (')[0]}</span>` : `<span class="muted small">Empty ${slotId.toUpperCase()}</span>`}
-                </div>
-                <div class="chrome-socket-sub">
-                  ${spec ? spec.mfr.split(' ')[0] : 'Drop compatible'}
-                </div>
-              </div>
-            </div>
+            <div class="chrome-region-slots">${podsHTML}</div>
           </div>
         `;
       };
@@ -1235,7 +1419,7 @@ export class ModalManager {
                draggable="true"
                style="border-color:${def?.color || '#38bdf8'}">
             <span class="cell-tag" style="color:${def?.color || '#fff'}">${(def?.slot || '').slice(0, 4).toUpperCase()}</span>
-            <span class="cell-count" style="color:var(--amber)">L${def?.licenseCost || 1}</span>
+            <span class="cell-count" style="color:${def?.passive?.heatCool ? 'var(--sky)' : 'var(--amber)'}">${this.formatCyberThermalBadge(def)}</span>
             ${this.spriteImgHTML(it, 48, 'cell-sprite')}
           </div>
         `;
@@ -1265,13 +1449,14 @@ export class ModalManager {
         if (selInstalledSlot) {
           actionBtns = `<button class="btn pink" data-remove-cyb="${selInstalledSlot}" ${canInstall ? '' : 'disabled'}>↓ Extract to Cryo-Tray</button>`;
         } else if (selItem) {
-          const existingInSlot = p.cybernetics[selDef.slot];
+          const regionSlots = p.cybernetics[selDef.slot] || [];
+          const hasOpenSlot = regionSlots.some((c) => !c);
           actionBtns = `
-            <button class="btn green" data-install-cyb="${selItem.uid}" ${canInstall ? '' : 'disabled'}>⚡ ${existingInSlot ? 'Swap Into' : 'Wire Into'} ${selDef.slot.toUpperCase()}</button>
+            <button class="btn green" data-install-cyb="${selItem.uid}" ${canInstall ? '' : 'disabled'}>⚡ ${hasOpenSlot ? 'Wire Into Open' : 'Swap Into'} ${selDef.slot.toUpperCase()} Bay</button>
           `;
         } else if (selCatalogItem) {
           const price = game.getBuyPrice(selCatalogItem);
-          const alreadyOwned = game.hasCyber(selDef.id) || backpackCybs.some((b) => b.cyberId === selDef.id);
+          const alreadyOwned = !selDef.stackable && (game.hasCyber(selDef.id) || backpackCybs.some((b) => b.cyberId === selDef.id));
           const canBuy = ripperOpenHere && p.eddies >= price && !alreadyOwned;
           actionBtns = `
             <button class="btn amber" data-buy-cyb="${selCatalogItem.uid}" ${canBuy ? '' : 'disabled'}>
@@ -1295,7 +1480,7 @@ export class ModalManager {
               </div>
               <div style="min-width:0;flex:1">
                 <div class="appraisal-name" style="color:${selDef.color}">${selDef.name}</div>
-                <div class="small muted">${selDef.archetype} • ${selDef.slot.toUpperCase()} SOCKET • LIC ${selDef.licenseCost}</div>
+                <div class="small muted">${selDef.archetype} • ${selDef.slot.toUpperCase()} BAY • ${this.formatCyberThermalBadge(selDef)}</div>
                 <div class="appraisal-spec-grid">
                   <div><span class="spec-k">MAT</span><span class="spec-v">${spec.material}</span></div>
                   <div><span class="spec-k">BUS</span><span class="spec-v">${spec.iface}</span></div>
@@ -1347,9 +1532,10 @@ export class ModalManager {
 
             <div class="chrome-rig-columns">
               <div class="chrome-socket-col">
-                ${renderSocketPod('head')}
-                ${renderSocketPod('torso')}
-                ${renderSocketPod('arms')}
+                ${renderSocketPod('soul')}
+                ${renderSocketPod('dermal')}
+                ${renderSocketPod('hands')}
+                ${renderSocketPod('legs')}
               </div>
 
               <div class="chrome-body-panel">
@@ -1362,9 +1548,9 @@ export class ModalManager {
               </div>
 
               <div class="chrome-socket-col">
-                ${renderSocketPod('face')}
-                ${renderSocketPod('back')}
-                ${renderSocketPod('legs')}
+                ${renderSocketPod('head')}
+                ${renderSocketPod('spine')}
+                ${renderSocketPod('skeletal')}
               </div>
             </div>
           </div>
@@ -1388,11 +1574,12 @@ export class ModalManager {
       // === TAB 2: ACTIVE RIPPERDOC SPECIALIZED CHROME MANIFEST ===
       const slotFilters = [
         { id: 'all', label: `ALL (${vendorStock.length})` },
+        { id: 'soul', label: 'SOUL' },
         { id: 'head', label: 'HEAD' },
-        { id: 'face', label: 'FACE' },
-        { id: 'torso', label: 'TORSO' },
-        { id: 'back', label: 'BACK' },
-        { id: 'arms', label: 'ARMS' },
+        { id: 'spine', label: 'SPINE' },
+        { id: 'dermal', label: 'DERMAL' },
+        { id: 'skeletal', label: 'SKELETAL' },
+        { id: 'hands', label: 'HANDS' },
         { id: 'legs', label: 'LEGS' },
       ];
       const filteredStock = vendorStock.filter((it) => {
@@ -1442,8 +1629,9 @@ export class ModalManager {
               const price = game.getBuyPrice(it);
               const installed = game.hasCyber(def.id);
               const inBag = backpackCybs.some((b) => b.cyberId === def.id);
-              const owned = installed || inBag;
+              const owned = !def.stackable && (installed || inBag);
               const canBuy = ripperOpenHere && p.eddies >= price && !owned;
+              const thermBadge = this.formatCyberThermalBadge(def);
               return `
                 <div class="catalog-card ${owned ? 'owned' : ''}" style="border-color:${owned ? 'var(--green)' : '#283a58'}">
                   <div class="appraisal-top-strip">
@@ -1458,7 +1646,7 @@ export class ModalManager {
                     <div style="min-width:0;flex:1">
                       <div class="space-between" style="margin-bottom:2px">
                         <span class="catalog-name" style="color:${def.color}">${def.name}</span>
-                        <span class="socket-lic mono">LIC ${def.licenseCost}</span>
+                        <span class="socket-lic mono" style="color:${def.passive?.heatCool ? 'var(--sky)' : 'var(--amber)'}">${thermBadge}</span>
                       </div>
                       <div class="small muted">${def.slot.toUpperCase()} SOCKET • ${def.archetype}</div>
                       <div class="catalog-specs">
@@ -1563,11 +1751,11 @@ export class ModalManager {
         const it = p.inventory.find((i) => i.uid === b.dataset.installCyb);
         const def = it ? CYBERNETICS[it.cyberId] : null;
         if (game.installCybernetic(b.dataset.installCyb) && def) {
-          this.selectedChromeRef = { source: 'slot', slot: def.slot };
-          this.docMessage = `"${def.name} wired clean into ${def.slot.toUpperCase()}. Neural bus is holding steady."`;
+          this.selectedChromeRef = { source: 'slot', slot: game.lastInstalledSlotKey || `${def.slot}:0` };
+          this.docMessage = `"${def.name} wired clean into ${def.slot.toUpperCase()}. Keep an eye on your heat gauge."`;
           this.docMood = 'success';
         } else {
-          this.docMessage = '"Hold up—license cap is maxed or you need my clinic chair first."';
+          this.docMessage = '"Need my clinic chair (or Auto-Doc), or you already have that implant wired."';
           this.docMood = 'warn';
         }
         this.renderCybernetics();
@@ -1576,7 +1764,8 @@ export class ModalManager {
     );
     this.box.querySelectorAll('[data-remove-cyb]').forEach((b) =>
       b.addEventListener('click', () => {
-        const oldId = p.cybernetics[b.dataset.removeCyb];
+        const parsed = parseCyberSlotRef(b.dataset.removeCyb);
+        const oldId = parsed && parsed.index !== null ? p.cybernetics[parsed.region]?.[parsed.index] : null;
         if (game.removeCybernetic(b.dataset.removeCyb)) {
           const newest = p.inventory[p.inventory.length - 1];
           this.selectedChromeRef = newest ? { source: 'inv', uid: newest.uid } : null;
@@ -1593,13 +1782,14 @@ export class ModalManager {
           const bought = p.inventory[p.inventory.length - 1];
           if (bought && bought.kind === 'cybernetic') {
             const def = CYBERNETICS[bought.cyberId];
-            if (def && !p.cybernetics[def.slot] && game.getLicenseUsed() + def.licenseCost <= game.getLicenseCap()) {
-              game.installCybernetic(bought.uid);
-              this.selectedChromeRef = { source: 'slot', slot: def.slot };
+            const regionSlots = def ? p.cybernetics[def.slot] || [] : [];
+            const hasOpen = regionSlots.some((c) => !c);
+            if (def && hasOpen && game.installCybernetic(bought.uid)) {
+              this.selectedChromeRef = { source: 'slot', slot: game.lastInstalledSlotKey || `${def.slot}:0` };
               this.docMessage = `"Sold and wired straight into ${def.slot.toUpperCase()}. Pleasure doing business."`;
             } else {
               this.selectedChromeRef = { source: 'inv', uid: bought.uid };
-              this.docMessage = '"Packed into your cryo-tray. Swap out a socket whenever you\'re ready."';
+              this.docMessage = '"Packed into your cryo-tray. Swap out a bay whenever you\'re ready."';
             }
             this.docMood = 'success';
           }
@@ -1659,29 +1849,36 @@ export class ModalManager {
       });
     };
 
-    const highlightTargetSocket = (targetSlot) => {
+    const highlightTargetSocket = (targetRegion) => {
       this.box.querySelectorAll('[data-chrome-slot]').forEach((el) => {
         el.classList.remove('drag-valid', 'drag-invalid');
-        if (!targetSlot) return;
-        if (el.dataset.chromeSlot === targetSlot && canInstall) el.classList.add('drag-valid');
+        if (!targetRegion) return;
+        if (el.dataset.chromeRegion === targetRegion && canInstall) el.classList.add('drag-valid');
         else el.classList.add('drag-invalid');
       });
       const bodyDrop = document.getElementById('chrome-body-dropzone');
       if (bodyDrop) {
-        bodyDrop.classList.toggle('drag-valid', !!targetSlot && canInstall);
+        bodyDrop.classList.toggle('drag-valid', !!targetRegion && canInstall);
       }
+    };
+
+    const getAtSlot = (slotKey) => {
+      const parsed = parseCyberSlotRef(slotKey);
+      if (!parsed || parsed.index === null) return null;
+      return p.cybernetics[parsed.region]?.[parsed.index] || null;
     };
 
     // Click, Hover, Tooltip, Right-Click & Double-Click on Socket Pods
     this.box.querySelectorAll('[data-chrome-slot]').forEach((pod) => {
       const slot = pod.dataset.chromeSlot;
-      const cidInstalled = p.cybernetics[slot];
+      const region = pod.dataset.chromeRegion;
+      const cidInstalled = getAtSlot(slot);
       const defInstalled = cidInstalled ? CYBERNETICS[cidInstalled] : null;
       if (defInstalled) pod.removeAttribute('title');
 
       pod.addEventListener('mouseenter', (e) => {
         if (!this.dragPayload) {
-          this.chromeHighlightSlot = slot;
+          this.chromeHighlightSlot = region;
           if (defInstalled) {
             this.showTooltip(
               this.buildChromeTooltipHTML(
@@ -1695,7 +1892,7 @@ export class ModalManager {
       });
       pod.addEventListener('mousemove', (e) => this.moveTooltip(e));
       pod.addEventListener('mouseleave', () => {
-        if (!this.dragPayload && this.chromeHighlightSlot === slot) this.chromeHighlightSlot = null;
+        if (!this.dragPayload && this.chromeHighlightSlot === region) this.chromeHighlightSlot = null;
         this.hideTooltip();
       });
       pod.addEventListener('click', () => {
@@ -1707,8 +1904,8 @@ export class ModalManager {
         this.renderCybernetics();
       });
       pod.addEventListener('dblclick', () => {
-        if (p.cybernetics[slot] && canInstall) {
-          const oldId = p.cybernetics[slot];
+        const oldId = getAtSlot(slot);
+        if (oldId && canInstall) {
           game.removeCybernetic(slot);
           this.docMessage = `"Extracted ${CYBERNETICS[oldId]?.name || 'implant'} and sealed it in your cryo-tray."`;
           this.docMood = 'active';
@@ -1718,9 +1915,9 @@ export class ModalManager {
       });
       pod.addEventListener('contextmenu', (e) => {
         e.preventDefault();
-        if (p.cybernetics[slot] && canInstall) {
+        const oldId = getAtSlot(slot);
+        if (oldId && canInstall) {
           this.hideTooltip();
-          const oldId = p.cybernetics[slot];
           game.removeCybernetic(slot);
           this.docMessage = `"Extracted ${CYBERNETICS[oldId]?.name || 'implant'} and sealed it in your cryo-tray."`;
           this.docMood = 'active';
@@ -1732,7 +1929,7 @@ export class ModalManager {
       // Drag FROM installed socket pod
       pod.addEventListener('dragstart', (e) => {
         this.hideTooltip();
-        const cid = p.cybernetics[slot];
+        const cid = getAtSlot(slot);
         if (!cid || !canInstall) {
           e.preventDefault();
           return;
@@ -1741,7 +1938,7 @@ export class ModalManager {
         e.dataTransfer.effectAllowed = 'move';
         e.dataTransfer.setData('text/plain', JSON.stringify({ source: 'chrome-slot', slot }));
         pod.classList.add('dragging');
-        this.chromeHighlightSlot = slot;
+        this.chromeHighlightSlot = region;
       });
       pod.addEventListener('dragend', () => clearChromeDragState());
 
@@ -1749,19 +1946,19 @@ export class ModalManager {
       pod.addEventListener('dragover', (e) => {
         if (this.dragPayload?.source === 'chrome-inv' && canInstall) {
           const def = CYBERNETICS[this.dragPayload.cyberId];
-          if (def && def.slot === slot) {
+          if (def && def.slot === region) {
             e.preventDefault();
             e.dataTransfer.dropEffect = 'move';
             pod.classList.add('drag-over');
-            this.chromeHighlightSlot = slot;
+            this.chromeHighlightSlot = region;
             this.chromePreviewCyberId = def.id;
-            this.chromePreviewSlot = slot;
+            this.chromePreviewSlot = region;
           }
         }
       });
       pod.addEventListener('dragleave', () => {
         pod.classList.remove('drag-over');
-        if (this.chromePreviewSlot === slot) {
+        if (this.chromePreviewSlot === region) {
           this.chromePreviewCyberId = null;
           this.chromePreviewSlot = null;
         }
@@ -1773,11 +1970,11 @@ export class ModalManager {
         if (payload?.source === 'chrome-inv') {
           const def = CYBERNETICS[payload.cyberId];
           if (game.installCybernetic(payload.uid, slot)) {
-            this.selectedChromeRef = { source: 'slot', slot };
-            this.docMessage = `"${def?.name || 'Implant'} wired clean into ${slot.toUpperCase()}. Neural bus is green."`;
+            this.selectedChromeRef = { source: 'slot', slot: game.lastInstalledSlotKey || slot };
+            this.docMessage = `"${def?.name || 'Implant'} wired clean into ${region.toUpperCase()} bay. Watch your thermal load."`;
             this.docMood = 'success';
           } else {
-            this.docMessage = '"Check your License Bus, runner—not enough neural headroom for that rig."';
+            this.docMessage = '"Cannot wire that implant into this bay (duplicate or clinic chair needed)."';
             this.docMood = 'warn';
           }
           this.renderCybernetics();
@@ -1786,7 +1983,7 @@ export class ModalManager {
       });
     });
 
-    // Drop directly ONTO Center Cyber-Body Canvas (auto-routes to matching slot + live previews on body!)
+    // Drop directly ONTO Center Cyber-Body Canvas (auto-routes to first open matching slot + live previews on body!)
     const bodyDrop = document.getElementById('chrome-body-dropzone');
     if (bodyDrop) {
       bodyDrop.addEventListener('dragover', (e) => {
@@ -1814,11 +2011,11 @@ export class ModalManager {
         if (payload?.source === 'chrome-inv') {
           const def = CYBERNETICS[payload.cyberId];
           if (game.installCybernetic(payload.uid) && def) {
-            this.selectedChromeRef = { source: 'slot', slot: def.slot };
-            this.docMessage = `"${def.name} wired clean into ${def.slot.toUpperCase()}. Neural bus is green."`;
+            this.selectedChromeRef = { source: 'slot', slot: game.lastInstalledSlotKey || `${def.slot}:0` };
+            this.docMessage = `"${def.name} wired clean into ${def.slot.toUpperCase()} bay. Watch your thermal load."`;
             this.docMood = 'success';
           } else {
-            this.docMessage = '"Check your License Bus, runner—not enough neural headroom for that rig."';
+            this.docMessage = '"Cannot wire that implant (already installed or clinic chair required)."';
             this.docMood = 'warn';
           }
           this.renderCybernetics();
@@ -1870,7 +2067,7 @@ export class ModalManager {
         cell.addEventListener('dblclick', () => {
           if (canInstall && def) {
             if (game.installCybernetic(uid)) {
-              this.selectedChromeRef = { source: 'slot', slot: def.slot };
+              this.selectedChromeRef = { source: 'slot', slot: game.lastInstalledSlotKey || `${def.slot}:0` };
             }
             this.renderCybernetics();
             this.ctrl.refreshUI();
@@ -1881,7 +2078,7 @@ export class ModalManager {
           if (canInstall && def) {
             this.hideTooltip();
             if (game.installCybernetic(uid)) {
-              this.selectedChromeRef = { source: 'slot', slot: def.slot };
+              this.selectedChromeRef = { source: 'slot', slot: game.lastInstalledSlotKey || `${def.slot}:0` };
             }
             this.renderCybernetics();
             this.ctrl.refreshUI();
@@ -1968,37 +2165,114 @@ export class ModalManager {
 
   }
 
-  // === 5. MEGACITY DISTRICT MAP & LIVE VENDOR SCHEDULE DIRECTORY ===
+  // === 5. ORGANIC MEGACITY TRANSIT MAP & LIVE VENDOR SCHEDULE DIRECTORY ===
   renderWorldMap() {
     const game = this.ctrl.game;
     const { clockStr, phase, day, hour } = game.getCityTime();
 
-    let gridHTML = '';
+    const districts = [];
     for (let y = 0; y < WORLD_HEIGHT; y++) {
       for (let x = 0; x < WORLD_WIDTH; x++) {
-        const d = game.worldMap[y][x];
+        districts.push(game.worldMap[y][x]);
+      }
+    }
+
+    // Build curved SVG highway & mag-rail transit edges between linked districts
+    const drawnEdges = new Set();
+    let edgesSVG = '';
+    for (const d of districts) {
+      const links = d.links || [];
+      for (const lk of links) {
+        const other = game.worldMap[lk.wy]?.[lk.wx];
+        if (!other) continue;
+        const key = d.wx < other.wx || (d.wx === other.wx && d.wy < other.wy)
+          ? `${d.wx},${d.wy}-${other.wx},${other.wy}`
+          : `${other.wx},${other.wy}-${d.wx},${d.wy}`;
+        if (drawnEdges.has(key)) continue;
+        drawnEdges.add(key);
+
+        const x1 = d.mapX ?? (80 + d.wx * 135);
+        const y1 = d.mapY ?? (70 + d.wy * 110);
+        const x2 = other.mapX ?? (80 + other.wx * 135);
+        const y2 = other.mapY ?? (70 + other.wy * 110);
+        const mx = (x1 + x2) / 2 + ((d.wx + d.wy) % 2 === 0 ? 12 : -12);
+        const my = (y1 + y2) / 2 + ((other.wx + other.wy) % 2 === 0 ? -10 : 10);
+        const isCurrentLink =
+          (d.wx === game.currentWx && d.wy === game.currentWy) ||
+          (other.wx === game.currentWx && other.wy === game.currentWy);
+        const stroke = lk.express
+          ? 'rgba(251, 191, 36, 0.42)'
+          : isCurrentLink
+          ? 'rgba(34, 211, 238, 0.72)'
+          : 'rgba(100, 116, 139, 0.34)';
+        const width = isCurrentLink ? 2.6 : lk.express ? 1.8 : 1.5;
+        const dash = lk.express ? 'stroke-dasharray="6 5"' : '';
+        edgesSVG += `<path d="M ${x1} ${y1} Q ${mx} ${my} ${x2} ${y2}" fill="none" stroke="${stroke}" stroke-width="${width}" ${dash} />`;
+      }
+    }
+
+    // Soft faction territory glow zones across the organic megacity layout
+    const territoryHalosSVG = `
+      <ellipse cx="195" cy="170" rx="110" ry="72" fill="rgba(52, 211, 153, 0.10)" />
+      <ellipse cx="220" cy="285" rx="145" ry="95" fill="rgba(255, 42, 133, 0.08)" />
+      <ellipse cx="380" cy="360" rx="175" ry="135" fill="rgba(163, 230, 53, 0.07)" />
+      <ellipse cx="660" cy="260" rx="190" ry="175" fill="rgba(251, 191, 36, 0.07)" />
+      <ellipse cx="900" cy="295" rx="115" ry="225" fill="rgba(34, 211, 238, 0.09)" />
+    `;
+
+    // Winding Neon Coolant Canal / River cutting naturally through the city
+    const riverSVG = `
+      <path d="M 30 435 C 145 450, 215 365, 315 350 C 420 335, 445 460, 540 555" fill="none" stroke="rgba(14, 165, 233, 0.24)" stroke-width="26" stroke-linecap="round" />
+      <path d="M 30 435 C 145 450, 215 365, 315 350 C 420 335, 445 460, 540 555" fill="none" stroke="rgba(56, 189, 248, 0.45)" stroke-width="4" stroke-dasharray="10 8" stroke-linecap="round" />
+      <path d="M 835 0 C 855 130, 815 245, 865 370 C 895 445, 855 510, 845 560" fill="none" stroke="rgba(34, 211, 238, 0.16)" stroke-width="18" />
+    `;
+
+    // Interactive organic city district nodes
+    const nodesHTML = districts
+      .map((d) => {
         const biome = BIOMES[d.biomeId];
-        const isCurrent = game.currentWx === x && game.currentWy === y;
-        const distVendors = NPC_DEFINITIONS.filter((n) => n.wx === x && n.wy === y && (n.role === 'ripperdoc' || n.role === 'gunrunner'));
+        const isCurrent = game.currentWx === d.wx && game.currentWy === d.wy;
+        const mx = d.mapX ?? (80 + d.wx * 135);
+        const my = d.mapY ?? (70 + d.wy * 110);
+        const leftPct = (mx / 1000) * 100;
+        const topPct = (my / 560) * 100;
+        const facId = d.ownerFaction || 'scavs';
+        const fac = FACTIONS[facId];
+        const rep = game.factions[facId] ?? 0;
+        const standing = getStandingLabel(rep);
+        const peaceful = game.isNeutralOrAlliedWith(facId);
+        const distVendors = NPC_DEFINITIONS.filter((n) => n.wx === d.wx && n.wy === d.wy && (n.role === 'ripperdoc' || n.role === 'gunrunner'));
         const vendorPips = distVendors
           .map((v) => {
             const sc = getNpcScheduleEntry(v, hour);
             const icon = v.role === 'ripperdoc' ? '✚' : '⌖';
-            return `<span title="${v.name}: ${v.specialty} (${v.openHoursText})" style="color:${sc.open ? v.color : '#475569'};font-weight:900">${icon}</span>`;
+            return `<span style="color:${sc.open ? v.color : '#64748b'}">${icon}</span>`;
           })
-          .join(' ');
-        gridHTML += `
-          <div class="world-cell ${isCurrent ? 'current' : ''}" data-travel="${x},${y}" style="border-top-color:${biome.color}">
-            <div class="space-between" style="font-size:11px">
-              <span class="mono" style="color:${biome.color};font-weight:800">${biome.recLevel || `T${d.tier}`}</span>
-              <span>${vendorPips} ${d.hasBoss ? (d.cleared ? '✓' : '☠') : d.visited ? '●' : ''}</span>
-            </div>
-            <div style="font-size:12px;font-weight:700;color:#fff;margin:4px 0;line-height:1.22">${d.name}</div>
-            <div style="font-size:10.5px;color:${isCurrent ? 'var(--cyan)' : biome.corpHQ ? 'var(--rose)' : 'var(--muted)'}">${isCurrent ? `HERE (FL-0${game.currentDepth})` : biome.safe ? 'Civic Plaza' : biome.corpHQ ? (d.hasBoss ? 'ARMORED HQ BOSS' : 'ARMORED CORP HQ') : d.hasBoss ? 'Boss FL-02' : biome.short}</div>
-          </div>
+          .join('');
+        const ringColor = isCurrent ? '#22d3ee' : peaceful ? '#34d399' : (fac?.color || biome.color);
+        const accessTip = peaceful
+          ? `NEUTRAL/ALLIED with ${fac?.name || facId} (${rep}) — ALL Megabuilding floors open!`
+          : `HOSTILE with ${fac?.name || facId} (${rep}) — Guards enforce lockdown.`;
+
+        return `
+          <button class="city-node ${isCurrent ? 'current' : ''} ${d.hasBoss && !d.cleared ? 'has-boss' : ''} ${peaceful ? 'peaceful' : 'hostile'}"
+            data-travel="${d.wx},${d.wy}"
+            style="left:${leftPct.toFixed(2)}%;top:${topPct.toFixed(2)}%;--node-col:${ringColor};--biome-col:${biome.color}"
+            title="${d.name} (${biome.name}) — ${accessTip}">
+            <span class="city-node-dot">
+              ${isCurrent ? '★' : d.hasBoss ? (d.cleared ? '✓' : '☠') : d.biomeId === 'hub' ? '◈' : ''}
+            </span>
+            <span class="city-node-label">
+              <strong>${d.name}</strong>
+              <span class="city-node-meta">
+                <span style="color:${standing.color}">${peaceful ? 'PASS' : 'LOCK'}</span>
+                ${vendorPips ? ` ${vendorPips}` : ''}
+              </span>
+            </span>
+          </button>
         `;
-      }
-    }
+      })
+      .join('');
 
     const vendorDirectoryHTML = NPC_DEFINITIONS.filter((n) => n.role === 'ripperdoc' || n.role === 'gunrunner')
       .map((n) => {
@@ -2022,26 +2296,38 @@ export class ModalManager {
       .join('');
 
     this.shell(
-      `SPRAWL MEGACITY MAP — DAY ${day} • ${clockStr} (${phase.label}) • LVL ${game.player.level}`,
+      `SPRAWL ORGANIC TRANSIT MAP — DAY ${day} • ${clockStr} (${phase.label}) • LVL ${game.player.level}`,
       `
       <div class="card" style="padding:10px 14px">
-        <div class="space-between">
+        <div class="space-between" style="gap:8px;flex-wrap:wrap">
           <div class="small soft">
-            Walk seamlessly across any <strong>N / S / E / W Street Gate</strong> to move block-to-block, ride <strong>City Lifts</strong> between vertical layers (including the <strong>Undercity Night-Market</strong> below Rust Market!), or click a district below to auto-walk/transit when out of combat.
+            Click any connected district node to travel via street arteries & mag-rail. Districts marked <strong style="color:var(--green)">PASS</strong> belong to factions you are <strong>Neutral/Allied</strong> with — granting full access to every megabuilding floor!
           </div>
           <div class="flex-gap">
             <button class="btn sm amber" id="btn-map-wait">⏱ Wait +2h</button>
           </div>
         </div>
       </div>
-      <div class="world-grid">${gridHTML}</div>
-      <div class="flex-gap small">
-        <span style="color:#34d399;font-weight:700">■ Civic Boulevard</span>
-        <span style="color:#fb7185;font-weight:700">■ Neon Slums</span>
-        <span style="color:#a3e635;font-weight:700">■ Acid Catacombs</span>
-        <span style="color:#fbbf24;font-weight:700">■ OmniCorp Foundry</span>
-        <span style="color:#22d3ee;font-weight:700">■ THE SPIRE</span>
-        <span class="muted">• ✚ Ripperdoc • ⌖ Gunrunner • ☠ Boss (Layer 2)</span>
+
+      <div class="city-map-viewport">
+        <svg class="city-map-svg" viewBox="0 0 1000 560" preserveAspectRatio="none">
+          ${territoryHalosSVG}
+          ${riverSVG}
+          ${edgesSVG}
+          <text x="155" y="132" fill="rgba(52,211,153,0.45)" font-size="11" font-family="monospace" font-weight="800">RUST MARKET FREE ZONE</text>
+          <text x="150" y="346" fill="rgba(255,42,133,0.45)" font-size="11" font-family="monospace" font-weight="800">NEO-SYNDICATE STRIP</text>
+          <text x="345" y="472" fill="rgba(163,230,53,0.42)" font-size="11" font-family="monospace" font-weight="800">SUB-CONDUIT BASIN</text>
+          <text x="585" y="146" fill="rgba(251,191,36,0.42)" font-size="11" font-family="monospace" font-weight="800">OMNICORP FOUNDRY BELT</text>
+          <text x="868" y="40" fill="rgba(34,211,238,0.55)" font-size="11" font-family="monospace" font-weight="800">THE SPIRE</text>
+        </svg>
+        <div class="city-node-layer">${nodesHTML}</div>
+      </div>
+
+      <div class="flex-gap small" style="flex-wrap:wrap">
+        <span style="color:#34d399;font-weight:700">● PASS = Neutral/Allied (All Floors Open)</span>
+        <span style="color:#fb7185;font-weight:700">● LOCK = Hostile Faction</span>
+        <span style="color:#fbbf24;font-weight:700">-- Expressway</span>
+        <span class="muted">• ✚ Ripperdoc • ⌖ Gunrunner • ☠ Boss</span>
       </div>
       <div class="card">
         <div class="section-label" style="margin-bottom:8px">LIVE CITY VENDOR & SHIFT DIRECTORY (${clockStr})</div>
@@ -2060,7 +2346,10 @@ export class ModalManager {
     this.box.querySelectorAll('[data-travel]').forEach((el) =>
       el.addEventListener('click', () => {
         const [wx, wy] = el.dataset.travel.split(',').map(Number);
-        if (game.travelWorld(wx, wy)) this.close();
+        if (game.travelWorld(wx, wy)) {
+          this.close();
+          this.ctrl.refreshUI();
+        }
       })
     );
   }
@@ -2421,11 +2710,9 @@ export class ModalManager {
 
     const str = game.getPlayerStat('STR');
     const ego = game.getPlayerStat('EGO');
-    const intel = game.getPlayerStat('INT');
     const cybCount = game.getInstalledCyberDefs().length;
     const cost = guard.bribeCost || prof.bribeBase || 40;
     const intimReq = guard.intimidateReq || 16;
-    const bluffReq = guard.bluffReq || 16;
 
     const layersSummaryHTML = (building.layers || [])
       .map((l) => `
@@ -2442,13 +2729,10 @@ export class ModalManager {
     if (!guard.cleared) {
       choicesHTML += `
         <button class="btn amber" id="grd-bribe" ${game.player.eddies >= cost ? '' : 'disabled'}>
-          €$ Bribe Guard (${cost}€$) — Clear Entrance &amp; Disable FL-02 Laser Grids
+          €$ Bribe Guard (${cost}€$) — Make Them Step Aside &amp; Disable FL-02 Laser Grids
         </button>
-        <button class="btn" id="grd-intimidate">
-          ⚡ Flex Chrome / Intimidate (STR ${str} / EGO ${ego} vs ${intimReq}, or 3+ Chrome [${cybCount}])
-        </button>
-        <button class="btn" id="grd-bluff">
-          💻 Spoof Maintenance Pass (INT ${intel} vs ${bluffReq}${game.hasCyber('cyberdeck') ? ' • CYBERDECK READY' : ''})
+        <button class="btn pink" id="grd-intimidate">
+          ⚡ Threaten / Intimidate Guard (STR ${str} / EGO ${ego} vs ${intimReq}, or 3+ Chrome [${cybCount}])
         </button>
       `;
     }
@@ -2485,7 +2769,7 @@ export class ModalManager {
               ${activeSpeech}
             </div>
             <div class="small muted" style="margin-top:8px">
-              <strong>Tip:</strong> Walk past the entrance doors into the Ground Lobby to step inside the <strong>Elevator Cab</strong> and ride between building layers.
+              <strong>Security Checkpoint:</strong> ${guard.cleared ? 'Guards have stepped aside — head through the open doors into the Ground Lobby to ride the <strong>Elevator Cab</strong>.' : 'Guards are physically blocking the front door. You must <strong>Threaten (Intimidate)</strong> or <strong>Bribe</strong> them to enter.'}
             </div>
           </div>
 
@@ -2512,12 +2796,6 @@ export class ModalManager {
     });
     document.getElementById('grd-intimidate')?.addEventListener('click', () => {
       const res = game.intimidateGuard(guard.uid);
-      this.npcSpeechOverride = res.message;
-      this.renderGuardDialogue(guard);
-      this.ctrl.refreshUI();
-    });
-    document.getElementById('grd-bluff')?.addEventListener('click', () => {
-      const res = game.bluffGuard(guard.uid);
       this.npcSpeechOverride = res.message;
       this.renderGuardDialogue(guard);
       this.ctrl.refreshUI();
@@ -2550,6 +2828,8 @@ export class ModalManager {
           ? `<span class="mono small muted">🔒 LOCKED</span>`
           : f.safe
           ? `<span class="mono small" style="color:var(--green);font-weight:800">SAFE ZONE</span>`
+          : f.factionAccess
+          ? `<span class="mono small" style="color:var(--green);font-weight:800">✓ FACTION ACCESS</span>`
           : f.cleared
           ? `<span class="mono small" style="color:var(--green)">✓ CLEARED</span>`
           : f.hasBoss
@@ -2630,7 +2910,7 @@ export class ModalManager {
             <div class="soft" style="margin-bottom:10px">${c.desc}</div>
             <div class="space-between">
               <span class="small" style="color:var(--green);font-weight:600">
-                Payout: ${c.rewardEddies}€$ • ${c.rewardXp} XP${c.rewardLicense ? ' • +1 License Cap!' : ''}${c.rewardMod ? ' • Random Weapon/Armor Mod!' : ''}${c.rewardCybernetic ? ' • Random Chrome Implant!' : ''}
+                Payout: ${c.rewardEddies}€$ • ${c.rewardXp} XP${c.rewardLicense ? ' • +10 Max Heat & +1/s Cool!' : ''}${c.rewardMod ? ' • Random Weapon/Armor Mod!' : ''}${c.rewardCybernetic ? ' • Random Chrome Implant!' : ''}
               </span>
               ${c.completed && !c.claimed ? `<button class="btn primary" data-claim="${c.id}">Claim Payout</button>` : ''}
             </div>
@@ -2719,6 +2999,23 @@ export class ModalManager {
       `;
     }).join('');
 
+    const playerTraits = game.getPlayerTraits ? game.getPlayerTraits(p) : [];
+    const traitsHTML = playerTraits.length
+      ? playerTraits
+          .map(
+            (t) => `
+          <div class="item-row" style="border-color:${t.kind === 'defect' ? 'rgba(251,113,133,0.45)' : 'rgba(56,189,248,0.35)'}">
+            <div>
+              <strong style="color:${t.kind === 'defect' ? 'var(--rose)' : 'var(--cyan)'}">${t.name}</strong>
+              <div class="small muted">${t.desc}</div>
+            </div>
+            <span class="mono small" style="color:${t.kind === 'defect' ? 'var(--rose)' : 'var(--amber)'};white-space:nowrap">${t.kind === 'defect' ? 'DEFECT' : t.category.toUpperCase()}</span>
+          </div>
+        `
+          )
+          .join('')
+      : '<div class="small muted">No bio-traits or defects — Baseline Human.</div>';
+
     this.shell(
       `SKILLS, ATTRIBUTES & FACTIONS — Stat Pts: ${p.statPoints} • Skill Pts: ${p.skillPoints}`,
       `
@@ -2731,6 +3028,10 @@ export class ModalManager {
           <div class="section-label">Sprawl Faction Standings</div>
           ${factionsHTML}
         </div>
+      </div>
+      <div class="card">
+        <div class="section-label">Genotype Bio-Traits & Defects</div>
+        <div style="display:flex;flex-direction:column;gap:6px">${traitsHTML}</div>
       </div>
       <div>
         <div class="section-label">Tactical Skill Tree (Skill Points: ${p.skillPoints})</div>
@@ -2882,18 +3183,36 @@ export class ModalManager {
   renderEndScreen(victory) {
     const game = this.ctrl.game;
     const p = game.player;
+    const isHeadPop = !victory && (p.headBlown || game.deathCause === 'CRANIAL DETONATION');
+    const canResleeve = !victory && game.mode === 'roleplay' && isHeadPop;
     this.shell(
-      victory ? 'SINGULARITY BROKEN — VICTORY!' : 'FLATLINED — RUN TERMINATED',
+      victory
+        ? 'SINGULARITY BROKEN — VICTORY!'
+        : isHeadPop
+        ? 'CRANIAL DETONATION — HEAD OBLITERATED'
+        : 'FLATLINED — RUN TERMINATED',
       `
-      <div class="card" style="text-align:center;padding:28px">
-        <h2 style="color:${victory ? 'var(--amber)' : 'var(--rose)'};font-size:22px;margin-bottom:10px">
-          ${victory ? `${p.name} TERMINATED THE APEX ARCHON!` : `${p.name} FLATLINED ON TURN ${game.turn}`}
+      <div class="card" style="text-align:center;padding:28px;${isHeadPop ? 'border-color:#ff1f44;background:rgba(40,6,12,0.92)' : ''}">
+        <h2 style="color:${victory ? 'var(--amber)' : '#ff1f44'};font-size:22px;margin-bottom:10px">
+          ${
+            victory
+              ? `${p.name} TERMINATED THE APEX ARCHON!`
+              : isHeadPop
+              ? `☠ ${p.name}'S HEAD EXPLODED ON TURN ${game.turn}! ☠`
+              : `${p.name} FLATLINED ON TURN ${game.turn}`
+          }
         </h2>
+        ${
+          !victory && game.deathDetail
+            ? `<p style="color:#fda4af;margin-bottom:12px;font-size:14px;font-weight:600">${game.deathDetail}</p>`
+            : ''
+        }
         <p class="soft" style="margin-bottom:18px;font-size:15px">
           Level ${p.level} ${p.archetypeName} • Hostiles Neutralized: ${p.kills} • Terminals Breached: ${p.terminalsHacked} • Eddies: ${p.eddies}€$
         </p>
         <div class="flex-gap" style="justify-content:center">
           ${victory ? `<button class="btn green" id="end-keep-playing">Keep Exploring Sprawl</button>` : ''}
+          ${canResleeve ? `<button class="btn green" id="end-resleeve">Re-Sleeve Clone at Rust Market (-25% €$)</button>` : ''}
           <button class="btn primary" id="end-new-run">Start New Run</button>
         </div>
       </div>
@@ -2901,6 +3220,12 @@ export class ModalManager {
       victory
     );
     document.getElementById('end-keep-playing')?.addEventListener('click', () => this.close());
+    document.getElementById('end-resleeve')?.addEventListener('click', () => {
+      if (game.resleeveCloneInHub()) {
+        this.close();
+        this.ctrl.refreshUI();
+      }
+    });
     document.getElementById('end-new-run')?.addEventListener('click', () => this.open('charcreate'));
   }
 
@@ -2917,7 +3242,7 @@ export class ModalManager {
     if (it.subtype === 'grenade') return 'GRN';
     if (it.subtype === 'heal' || it.subtype === 'adrenaline') return 'MED';
     if (it.subtype === 'ammo') return 'CEL';
-    if (it.subtype === 'license') return 'LIC';
+    if (it.subtype === 'license') return 'THM';
     return 'USE';
   }
 
@@ -2946,7 +3271,9 @@ export class ModalManager {
   formatShortItemStat(it) {
     if (it.kind === 'melee') return `${it.damage} • PV ${it.pv}`;
     if (it.kind === 'ranged') return `${it.damage} • PV ${it.pv} • R${it.range}`;
-    if (it.kind === 'armor') return `AV +${it.av || 0} • DV ${it.dv >= 0 ? `+${it.dv || 0}` : it.dv}`;
+    if (it.kind === 'armor') {
+      return `AV +${it.av || 0} • DV ${it.dv >= 0 ? `+${it.dv || 0}` : it.dv}${it.heatCoolBonus ? ` • -${it.heatCoolBonus}H/s` : ''}`;
+    }
     return '';
   }
 
@@ -2983,7 +3310,7 @@ export class ModalManager {
       return `Ranged (${it.fireMode}) • ${it.damage} • PV ${it.pv} • Rng ${it.range} • ${it.damageType}${it.knockback ? ` • KB ${it.knockback}` : ''}${it.shredAV ? ` • Shred ${it.shredAV} AV` : ''}`;
     }
     if (it.kind === 'armor') {
-      return `Armor (${it.slot}) • AV +${it.av || 0} • DV ${it.dv >= 0 ? `+${it.dv || 0}` : it.dv}${it.hpBonus ? ` • +${it.hpBonus} HP` : ''}${it.shieldBonus ? ` • +${it.shieldBonus} SHD` : ''}${it.ramBonus ? ` • +${it.ramBonus} RAM` : ''}`;
+      return `Armor (${it.slot}) • AV +${it.av || 0} • DV ${it.dv >= 0 ? `+${it.dv || 0}` : it.dv}${it.heatCoolBonus ? ` • -${it.heatCoolBonus} Heat/s COOL` : ''}${it.maxHeatBonus ? ` • +${it.maxHeatBonus} Max Heat` : ''}${it.hpBonus ? ` • +${it.hpBonus} HP` : ''}${it.shieldBonus ? ` • +${it.shieldBonus} SHD` : ''}${it.ramBonus ? ` • +${it.ramBonus} RAM` : ''}`;
     }
     if (it.kind === 'mod') {
       return `Attachable Mod (${(it.target || 'gear').toUpperCase()}) — ${it.desc || ''} Drag onto compatible equipped gear in [I]!`;
@@ -2993,7 +3320,7 @@ export class ModalManager {
     }
     if (it.kind === 'cybernetic') {
       const def = CYBERNETICS[it.cyberId];
-      return def ? `${def.slot.toUpperCase()} • LIC ${def.licenseCost} • ${def.shortDesc}` : it.desc;
+      return def ? `${def.slot.toUpperCase()} BAY • ${this.formatCyberThermalBadge(def)} • ${def.shortDesc}` : it.desc;
     }
     return it.desc || '';
   }

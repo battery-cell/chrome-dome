@@ -292,6 +292,14 @@ export function drawTile(ctx, tileId, px, py, size, biome, timeSec, neighbors = 
       drawCanvasPixelPerfect(ctx, getDoorTexture(false), px, py, s, s);
       break;
 
+    case TILES.DOOR_LOCKED:
+      drawCanvasPixelPerfect(ctx, getDoorTexture(false), px, py, s, s);
+      ctx.fillStyle = 'rgba(255, 31, 68, 0.32)';
+      ctx.fillRect(px + 2, py + 2, s - 4, s - 4);
+      ctx.fillStyle = '#ff1f44';
+      ctx.fillRect(px + 4, py + Math.floor(s * 0.44), s - 8, Math.max(3, Math.floor(s * 0.14)));
+      break;
+
     case TILES.DOOR_OPEN:
       drawCanvasPixelPerfect(ctx, getDoorTexture(true), px, py, s, s);
       break;
@@ -506,25 +514,37 @@ export function drawPlayerSprite(ctx, px, py, size, game, timeSec, flashAlpha = 
   const cy = py + size / 2;
   const cloaked = p.statuses.cloak > 0;
   const sdv = p.statuses.sandevistan > 0;
+  const hs = game.getPlayerHeatState ? game.getPlayerHeatState() : null;
+  const overheated = !!hs?.overheated;
+  const inTorpor = !!hs?.inTorpor;
+  const heatCritical = hs?.tier === 'critical' || overheated;
 
   ctx.save();
   if (cloaked) ctx.globalAlpha = 0.45 + 0.14 * Math.sin(timeSec * 8);
 
-  const moving = !!p.isMoving;
+  const moving = !!p.isMoving && !p.headBlown;
   const walkPhase = p.walkCycle || 0;
-  const strideBob = moving ? -Math.abs(Math.sin(walkPhase)) * 2.6 : 0;
-  const strideTilt = moving ? Math.sin(walkPhase) * 0.055 : 0;
+  const strideBob = moving ? -Math.abs(Math.sin(walkPhase)) * (inTorpor ? 1.4 : 2.6) : 0;
+  const strideTilt = moving ? Math.sin(walkPhase) * (inTorpor ? 0.09 : 0.055) : 0;
   const facing = p.facingX === -1 ? -1 : 1;
 
-  // Ground shadow + crisp cyan locator ring beneath boots (subtly compresses mid-stride!)
+  // Ground shadow + crisp locator ring beneath boots (turns molten crimson during Overheat/Torpor!)
   const shadowScale = moving ? 0.92 + Math.abs(Math.cos(walkPhase)) * 0.1 : 1;
   ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
   ctx.beginPath();
   ctx.ellipse(cx, py + size - 3, size * 0.36 * shadowScale, size * 0.13 * shadowScale, 0, 0, Math.PI * 2);
   ctx.fill();
 
-  ctx.strokeStyle = sdv ? '#ffffff' : 'rgba(46, 230, 255, 0.78)';
-  ctx.lineWidth = 1.4;
+  ctx.strokeStyle = p.headBlown
+    ? 'rgba(220, 20, 60, 0.9)'
+    : overheated || inTorpor
+    ? `rgba(255, 45, 75, ${(0.55 + 0.35 * Math.sin(timeSec * 8)).toFixed(2)})`
+    : heatCritical
+    ? 'rgba(251, 146, 60, 0.85)'
+    : sdv
+    ? '#ffffff'
+    : 'rgba(46, 230, 255, 0.78)';
+  ctx.lineWidth = overheated || inTorpor ? 2.1 : 1.4;
   ctx.beginPath();
   ctx.ellipse(cx, py + size - 3, size * 0.38, size * 0.14, 0, 0, Math.PI * 2);
   ctx.stroke();
@@ -534,12 +554,44 @@ export function drawPlayerSprite(ctx, px, py, size, game, timeSec, flashAlpha = 
   const drawS = Math.round(size * 1.12);
   ctx.save();
   ctx.translate(Math.round(cx), Math.round(py + size - 1 + strideBob));
-  if (strideTilt !== 0) ctx.rotate(strideTilt);
+  if (p.headBlown) ctx.rotate(facing * 0.18);
+  else if (strideTilt !== 0) ctx.rotate(strideTilt);
   if (facing < 0) ctx.scale(-1, 1);
   if (!drawCanvasPixelPerfect(ctx, spr32, -Math.round(drawS / 2), -drawS, drawS, drawS)) {
     drawSpritePixelPerfect(ctx, 'player', -Math.round(size / 2), -size - 1, size, 0);
   }
   ctx.restore();
+
+  // Rising thermal steam & sparks when Critical / Overheated / Torpor!
+  if (heatCritical && !p.headBlown) {
+    const wisps = overheated ? 4 : 2;
+    for (let i = 0; i < wisps; i++) {
+      const ph = (timeSec * (overheated ? 2.6 : 1.7) + i * 0.37) % 1;
+      const sx = cx + Math.sin(timeSec * 5 + i * 2.1) * (size * 0.22);
+      const sy = py + size * 0.35 - ph * size * 0.55;
+      ctx.globalAlpha = (1 - ph) * (overheated ? 0.72 : 0.45);
+      ctx.fillStyle = i % 2 === 0 ? '#ff4d2e' : '#cbd5e1';
+      ctx.beginPath();
+      ctx.arc(sx, sy, (overheated ? 3.2 : 2.3) * (1 - ph * 0.4), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // Headless smoking/spurting neck mist after Cranial Detonation!
+  if (p.headBlown) {
+    for (let i = 0; i < 4; i++) {
+      const ph = (timeSec * 3.1 + i * 0.25) % 1;
+      const sx = cx + Math.sin(i * 1.9 + timeSec * 4) * size * 0.18;
+      const sy = py + size * 0.28 - ph * size * 0.48;
+      ctx.globalAlpha = (1 - ph) * 0.85;
+      ctx.fillStyle = i % 2 === 0 ? '#dc143c' : '#94a3b8';
+      ctx.beginPath();
+      ctx.arc(sx, sy, 2.8 * (1 - ph * 0.35), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
 
   // Hit-flash overlay when player takes damage
   if (flashAlpha > 0.02) {

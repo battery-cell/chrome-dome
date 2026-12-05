@@ -964,6 +964,41 @@ export class SynthAudio {
         break;
       }
 
+      case 'overheat': {
+        // Pressurized thermal steam hiss + harsh industrial heat-sink warning buzz
+        noiseBurst({ delay: 0, dur: 0.34, vol: 0.28, filterType: 'bandpass', freqStart: 3200, freqEnd: 1100, q: 1.6, punch: true, reverb: 0.32 });
+        bodyTone({ delay: 0.02, dur: 0.22, vol: 0.22, type: 'sawtooth', fStart: 220, fEnd: 145, attack: 0.008 });
+        mechClick(0.06, 1750, 0.16, 0.032);
+        break;
+      }
+
+      case 'torpor': {
+        // Heavy sluggish neural down-sweep + muffled sub-bass heartbeat drop
+        bodyTone({ delay: 0, dur: 0.52, vol: 0.38, type: 'sine', fStart: 120, fEnd: 34, attack: 0.02, punch: true, reverb: 0.55 });
+        bodyTone({ delay: 0.22, dur: 0.36, vol: 0.24, type: 'triangle', fStart: 78, fEnd: 38, attack: 0.03, reverb: 0.45 });
+        noiseBurst({ delay: 0.04, dur: 0.32, vol: 0.14, filterType: 'lowpass', freqStart: 360, freqEnd: 110, q: 1.8 });
+        break;
+      }
+
+      case 'gore': {
+        // Wet meaty arterial splatter + subtle bone/tissue crunch
+        noiseBurst({ delay: 0, dur: 0.13, vol: 0.26, filterType: 'bandpass', freqStart: 920 * this.jitter(0.14), freqEnd: 320, q: 1.9, punch: true, reverb: 0.2 });
+        noiseBurst({ delay: 0.03, dur: 0.09, vol: 0.19, filterType: 'bandpass', freqStart: 2100 * this.jitter(0.16), freqEnd: 680, q: 2.6 });
+        bodyTone({ delay: 0, dur: 0.09, vol: 0.24, type: 'sine', fStart: 135 * this.jitter(0.1), fEnd: 42, punch: true });
+        break;
+      }
+
+      case 'head_explode': {
+        // Catastrophic cranial thermal-pop: pressurized rupture + wet gore fountain + chrome shrapnel + flatline ring
+        bodyTone({ delay: 0, dur: 0.26, vol: 0.58, type: 'sine', fStart: 260, fEnd: 28, attack: 0.002, punch: true, reverb: 0.65 });
+        noiseBurst({ delay: 0, dur: 0.24, vol: 0.46, filterType: 'bandpass', freqStart: 1400, freqEnd: 260, q: 1.3, punch: true, reverb: 0.55 });
+        noiseBurst({ delay: 0.04, dur: 0.34, vol: 0.32, filterType: 'bandpass', freqStart: 2600, freqEnd: 520, q: 2.1, reverb: 0.45 });
+        mechClick(0.08, 3600, 0.22, 0.035);
+        mechClick(0.16, 2400, 0.16, 0.028);
+        bodyTone({ delay: 0.22, dur: 1.05, vol: 0.14, type: 'sine', fStart: 1680, fEnd: 1640, attack: 0.04, reverb: 0.5 });
+        break;
+      }
+
       case 'death': {
         // Heavy muffled collapse thud + cold flatline tone
         bodyTone({ delay: 0, dur: 0.45, vol: 0.5, type: 'sine', fStart: 95, fEnd: 24, punch: true, reverb: 0.6 });

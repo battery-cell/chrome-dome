@@ -124,17 +124,20 @@ function renderLeftPanel(game) {
   const av = game.getPlayerAV();
   const dv = game.getPlayerDV();
   const qn = game.getPlayerQuickness();
-  const licUsed = game.getLicenseUsed();
-  const licCap = game.getLicenseCap();
+  const coolRate = game.getPlayerHeatCoolRate ? game.getPlayerHeatCoolRate() : 2;
   const xpPct = p.nextXp > 0 ? Math.max(0, Math.min(100, (p.xp / p.nextXp) * 100)) : 0;
 
+  const hs = game.getPlayerHeatState ? game.getPlayerHeatState() : { tier: 'nominal', label: 'NOMINAL', color: '#f5b82e', overheated: false, inTorpor: false };
   const pills = [];
   if (p.statuses.sandevistan > 0) pills.push(`<span class="status-tag" style="color:var(--cyan)">SDV ${p.statuses.sandevistan}t</span>`);
+  if (p.statuses.berserk > 0) pills.push(`<span class="status-tag" style="color:#ef4444">BRK ${p.statuses.berserk}t</span>`);
+  if (p.statuses.ballisticLock > 0) pills.push(`<span class="status-tag" style="color:#94a3b8">LOCK ${p.statuses.ballisticLock}t</span>`);
   if (p.statuses.cloak > 0) pills.push(`<span class="status-tag" style="color:var(--purple)">CLK ${p.statuses.cloak}t</span>`);
   if (p.statuses.stim > 0) pills.push(`<span class="status-tag" style="color:var(--amber)">STIM ${p.statuses.stim}t</span>`);
   if (p.statuses.ping > 0) pills.push(`<span class="status-tag" style="color:var(--green)">PING ${p.statuses.ping}t</span>`);
   if (p.chronoAnchor) pills.push(`<span class="status-tag" style="color:var(--purple)">ANC ${p.chronoAnchor.turnsLeft}t</span>`);
-  if (p.statuses.overheat > 0) pills.push(`<span class="status-tag" style="color:var(--orange)">HOT ${p.statuses.overheat}t</span>`);
+  if (p.statuses.overheat > 0) pills.push(`<span class="status-tag pulse-danger" style="color:#ff1f44">OVERHEAT ${p.statuses.overheat}t</span>`);
+  if (p.statuses.torpor > 0) pills.push(`<span class="status-tag pulse-danger" style="color:#fb923c">TORPOR ${p.statuses.torpor}t</span>`);
   if (p.statuses.bleed > 0) pills.push(`<span class="status-tag" style="color:var(--red)">BLD ${p.statuses.bleed}t</span>`);
   if (p.statuses.burn > 0) pills.push(`<span class="status-tag" style="color:var(--orange)">BRN ${p.statuses.burn}t</span>`);
   if (p.statuses.empStun > 0) pills.push(`<span class="status-tag" style="color:var(--sky)">EMP ${p.statuses.empStun}t</span>`);
@@ -177,7 +180,7 @@ function renderLeftPanel(game) {
       <div class="vitals-stack">
         ${vitalBarHTML('HP', p.hp, p.maxHp, '#ff3b5c')}
         ${p.maxShield > 0 ? vitalBarHTML('SHD', p.shield, p.maxShield, '#2ee6ff', game.hasCyber('reactive_shield') ? ` <span style="color:var(--sky)">[${p.capacitorCharge}]</span>` : '') : ''}
-        ${vitalBarHTML('HEAT', p.heat, p.maxHeat, p.heat > p.maxHeat * 0.75 ? '#ff3b5c' : '#f5b82e')}
+        ${vitalBarHTML('HEAT', p.heat, p.maxHeat, hs.color, hs.tier !== 'nominal' ? ` <span style="color:${hs.color};font-weight:800">[${hs.label}]</span>` : '')}
         ${vitalBarHTML('RAM', p.ram, p.maxRam, '#4ade80')}
       </div>
 
@@ -189,7 +192,7 @@ function renderLeftPanel(game) {
         <div class="stat-cell" title="Armor Value"><span class="sl">AV</span><span class="sv">${av}</span></div>
         <div class="stat-cell" title="Dodge Value"><span class="sl">DV</span><span class="sv">${dv}</span></div>
         <div class="stat-cell" title="Quickness"><span class="sl">QN</span><span class="sv" style="color:var(--cyan)">${qn}</span></div>
-        <div class="stat-cell" title="Chrome License"><span class="sl">LIC</span><span class="sv" style="color:var(--amber)">${licUsed}/${licCap}</span></div>
+        <div class="stat-cell" title="Passive Heat Cooling per second (wear Heat-Sinked Clothes or install Internal Coolant!)"><span class="sl">COOL</span><span class="sv" style="color:var(--sky)">-${coolRate}/s</span></div>
       </div>
       <div class="res-ledger" style="grid-template-columns:1fr 1fr">
         <div class="res-cell"><span class="sl">€$</span><span class="sv" style="color:var(--green)">${p.eddies}</span></div>
@@ -255,6 +258,8 @@ function renderActionDock(game, controller) {
 
   const mainW = game.getPrimaryMeleeWeapon();
   const dashCd = p.rtDashCd || 0;
+  const overheated = game.isPlayerOverheated ? game.isPlayerOverheated() : false;
+  const inTorpor = (p.statuses?.torpor || 0) > 0;
   let html = `
     <button class="hot-btn" data-action="fire" title="Left-Click on map to shoot toward your mouse cursor in real time">
       <div class="hb-top"><kbd>LMB</kbd><span class="mono" style="color:var(--amber)">${rngW ? `${rngW.ammoCost || 1} Cell` : '—'}</span></div>
@@ -266,10 +271,10 @@ function renderActionDock(game, controller) {
       <div class="hb-name" style="color:var(--cyan)">${mainW.isBreachKick ? 'Breach Kick' : 'Slash'}</div>
       <div class="hb-meta">${mainW.name.slice(0, 16)}</div>
     </button>
-    <button class="hot-btn ${dashCd > 0 ? 'on-cd' : ''}" data-action="dash" title="Press SPACE or SHIFT to Dodge-Dash through enemy bullets">
-      <div class="hb-top"><kbd>SPC</kbd><span class="mono" style="color:${dashCd > 0 ? 'var(--rose)' : 'var(--sky)'}">${dashCd > 0 ? `${dashCd.toFixed(1)}s` : 'READY'}</span></div>
-      <div class="hb-name" style="color:var(--sky)">Dodge-Dash</div>
-      <div class="hb-meta">i-Frames • Evade</div>
+    <button class="hot-btn ${dashCd > 0 || inTorpor ? 'on-cd' : ''}" data-action="dash" title="${inTorpor ? 'LOCKED BY TORPOR! Cool down to restore Dodge-Dash.' : game.hasCyber('thruster_legs') ? 'Thrust-Vector Dash [SPACE/SHIFT]: +55% rocket surge, +20 Heat per dash!' : 'Press SPACE or SHIFT to Dodge-Dash through enemy bullets (0 Heat)'}">
+      <div class="hb-top"><kbd>SPC</kbd><span class="mono" style="color:${inTorpor ? '#ff4d2e' : dashCd > 0 ? 'var(--rose)' : game.hasCyber('thruster_legs') ? 'var(--orange)' : 'var(--sky)'}">${inTorpor ? 'TORPOR' : dashCd > 0 ? `${dashCd.toFixed(1)}s` : game.hasCyber('thruster_legs') ? '20H' : 'READY'}</span></div>
+      <div class="hb-name" style="color:${inTorpor ? '#ff4d2e' : game.hasCyber('thruster_legs') ? 'var(--orange)' : 'var(--sky)'}">${game.hasCyber('thruster_legs') ? 'Thrust-Dash' : 'Dodge-Dash'}</div>
+      <div class="hb-meta">${inTorpor ? 'Servos Locked' : game.hasCyber('thruster_legs') ? '+55% Boost • 20H' : 'i-Frames • Evade'}</div>
     </button>
   `;
 
@@ -281,11 +286,15 @@ function renderActionDock(game, controller) {
     const costParts = [];
     if (ab.ramCost) costParts.push(`${ab.ramCost}R`);
     if (ab.heatCost) costParts.push(`${ab.heatCost}H`);
+    const dangerPop = overheated && (cd <= 0 || isRewind);
+    const tipText = dangerPop
+      ? `⚠ OVERHEATED! 25% CHANCE TO BLOW YOUR HEAD UP ON USE! — ${ab.desc}`
+      : ab.desc;
     html += `
-      <button class="hot-btn ${isActive ? 'active' : ''} ${cd > 0 && !isRewind ? 'on-cd' : ''}" data-ability="${ab.id}" title="${ab.desc}">
-        <div class="hb-top"><kbd>${keyNum}</kbd><span class="mono" style="color:${cd > 0 && !isRewind ? 'var(--rose)' : ab.color}">${isRewind ? 'REWIND!' : cd > 0 ? `${cd}s` : costParts.join(' ') || 'READY'}</span></div>
-        <div class="hb-name" style="color:${ab.color}">${ab.icon} ${isRewind ? 'Rewind Time' : ab.name}</div>
-        <div class="hb-meta">${ab.targetMode === 'self' ? 'Instant / Self' : `Range ${ab.range || 6}`}</div>
+      <button class="hot-btn ${isActive ? 'active' : ''} ${cd > 0 && !isRewind ? 'on-cd' : ''} ${dangerPop ? 'overheat-danger' : ''}" data-ability="${ab.id}" title="${tipText}">
+        <div class="hb-top"><kbd>${keyNum}</kbd><span class="mono" style="color:${dangerPop ? '#ff1f44' : cd > 0 && !isRewind ? 'var(--rose)' : ab.color}">${dangerPop ? '☠ 25% POP' : isRewind ? 'REWIND!' : cd > 0 ? `${cd}s` : costParts.join(' ') || 'READY'}</span></div>
+        <div class="hb-name" style="color:${dangerPop ? '#ff6b81' : ab.color}">${ab.icon} ${isRewind ? 'Rewind Time' : ab.name}</div>
+        <div class="hb-meta">${dangerPop ? 'OVERHEAT RISK!' : ab.targetMode === 'self' ? 'Instant / Self' : `Range ${ab.range || 6}`}</div>
       </button>
     `;
   });
@@ -383,11 +392,11 @@ export function renderInspector(game, tilePos) {
   let html = '';
   if (actor && actor.isGuard) {
     html += `
-      <div class="insp-title" style="color:${actor.color}">${actor.name} <span style="font-size:11px;color:${actor.cleared ? 'var(--green)' : 'var(--rose)'}">[${actor.cleared ? 'CLEARED' : 'GUARDING'}]</span></div>
+      <div class="insp-title" style="color:${actor.color}">${actor.name} <span style="font-size:11px;color:${actor.cleared ? 'var(--green)' : 'var(--rose)'}">[${actor.cleared ? 'CLEARED' : 'BLOCKING DOOR'}]</span></div>
       <div class="small soft"><strong>${actor.title}</strong> • ${actor.factionLabel || 'Building Security'}</div>
       <div class="small" style="color:var(--cyan);margin-top:3px">Post: ${actor.buildingName || 'Building Entrance'}</div>
-      <div class="small muted" style="margin-top:2px">${actor.cleared ? 'Clearance granted — will not hassle you at the door.' : 'Get too close and they\'ll tell you to bugger off!'}</div>
-      <div class="small" style="margin-top:5px;color:var(--green)"><strong>Click, Bump, or press [E] nearby to Talk / Bribe / Intimidate!</strong></div>
+      <div class="small muted" style="margin-top:2px">${actor.cleared ? 'Stepped aside — front doors are open.' : 'Standing directly in front of the door — blocks entry!'}</div>
+      <div class="small" style="margin-top:5px;color:var(--green)"><strong>Click, Bump, or press [E] nearby to Threaten or Bribe!</strong></div>
     `;
   } else if (actor && actor.isNpc) {
     html += `

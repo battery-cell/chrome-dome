@@ -7,16 +7,40 @@ export const BODY_LOGICAL_H = 216;
 
 // Normalized (0..1) anatomical anchor points for callout leader lines & slot highlights
 export const BODY_ANCHORS = {
-  head:  { x: 0.50, y: 0.11, side: 'left',  portY: 0.16, label: 'HEAD' },
-  face:  { x: 0.50, y: 0.16, side: 'right', portY: 0.16, label: 'FACE' },
-  torso: { x: 0.50, y: 0.36, side: 'left',  portY: 0.44, label: 'TORSO' },
-  back:  { x: 0.50, y: 0.31, side: 'right', portY: 0.44, label: 'SPINE' },
-  arms:  { x: 0.27, y: 0.46, side: 'left',  portY: 0.72, label: 'ARMS' },
-  legs:  { x: 0.58, y: 0.72, side: 'right', portY: 0.72, label: 'LEGS' },
+  soul:     { x: 0.50, y: 0.10, side: 'left',  portY: 0.12, label: 'SOUL' },
+  head:     { x: 0.50, y: 0.16, side: 'right', portY: 0.15, label: 'HEAD' },
+  dermal:   { x: 0.37, y: 0.34, side: 'left',  portY: 0.36, label: 'DERMAL' },
+  spine:    { x: 0.50, y: 0.31, side: 'right', portY: 0.42, label: 'SPINE' },
+  skeletal: { x: 0.50, y: 0.40, side: 'right', portY: 0.72, label: 'SKELETAL' },
+  hands:    { x: 0.27, y: 0.48, side: 'left',  portY: 0.60, label: 'HANDS' },
+  legs:     { x: 0.42, y: 0.76, side: 'left',  portY: 0.84, label: 'LEGS' },
 };
 
+function flattenCyberIds(cybernetics) {
+  const out = [];
+  for (const val of Object.values(cybernetics || {})) {
+    if (Array.isArray(val)) {
+      for (const cid of val) if (cid) out.push(cid);
+    } else if (typeof val === 'string' && val) {
+      out.push(val);
+    }
+  }
+  return out;
+}
+
+function isRegionWired(cybernetics, slot) {
+  const val = cybernetics?.[slot];
+  if (Array.isArray(val)) return val.some(Boolean);
+  return !!val;
+}
+
+function regionKeyOf(slotRef) {
+  if (!slotRef) return null;
+  return String(slotRef).split(':')[0];
+}
+
 export function computeBodyProfile(cybernetics, playerStats = null) {
-  const installed = new Set(Object.values(cybernetics || {}).filter(Boolean));
+  const installed = new Set(flattenCyberIds(cybernetics));
   let muscleScore = 0;
 
   if (installed.has('grapple_winch')) muscleScore += 2;
@@ -53,6 +77,7 @@ export function computeBodyProfile(cybernetics, playerStats = null) {
     hasChronoTether: installed.has('chrono_tether'),
     hasSmartOptics: installed.has('smart_optics'),
     hasThrusterLegs: installed.has('thruster_legs'),
+    hasInternalCoolant: installed.has('internal_coolant'),
   };
 }
 
@@ -126,8 +151,8 @@ function drawSeeThroughAnatomy(ctx, cx, s, bulk, options) {
   const pulse = 0.65 + 0.35 * Math.sin(timeSec * 6);
 
   const zoneStyle = (slot, accent = '#2ee6ff') => {
-    const hi = activeSlot === slot;
-    const wired = !!installed[slot];
+    const hi = regionKeyOf(activeSlot) === slot;
+    const wired = isRegionWired(installed, slot);
     return {
       stroke: hi ? accent : wired ? accent : baseLine,
       fill: hi ? 'rgba(46, 230, 255, 0.18)' : wired ? 'rgba(46, 230, 255, 0.09)' : faintFill,
@@ -136,9 +161,9 @@ function drawSeeThroughAnatomy(ctx, cx, s, bulk, options) {
     };
   };
 
-  // 1. HEAD / CRANIAL DOME ZONE
+  // 1. SOUL / BRAIN CORTEX DOME ZONE
   {
-    const st = zoneStyle('head', '#34d399');
+    const st = zoneStyle('soul', '#34d399');
     ctx.save();
     ctx.globalAlpha = st.alpha;
     ctx.strokeStyle = st.stroke;
@@ -156,9 +181,9 @@ function drawSeeThroughAnatomy(ctx, cx, s, bulk, options) {
     ctx.restore();
   }
 
-  // 2. FACE / OCULAR VISOR ZONE
+  // 2. HEAD / OCULAR VISOR ZONE
   {
-    const st = zoneStyle('face', '#ff3b5c');
+    const st = zoneStyle('head', '#ff3b5c');
     ctx.save();
     ctx.globalAlpha = st.alpha;
     ctx.strokeStyle = st.stroke;
@@ -177,9 +202,9 @@ function drawSeeThroughAnatomy(ctx, cx, s, bulk, options) {
     ctx.restore();
   }
 
-  // 3. BACK / VERTEBRAL SPINE COLUMN (Visible right through the transparent body!)
+  // 3. SPINE / VERTEBRAL REFLEX COLUMN (Single-slot high-impact bus!)
   {
-    const st = zoneStyle('back', '#fb923c');
+    const st = zoneStyle('spine', '#fb923c');
     ctx.save();
     ctx.globalAlpha = st.alpha;
     ctx.strokeStyle = st.stroke;
@@ -200,9 +225,9 @@ function drawSeeThroughAnatomy(ctx, cx, s, bulk, options) {
     ctx.restore();
   }
 
-  // 4. TORSO / THORACIC RIBCAGE & HEART CAVITY
+  // 4. SKELETAL / THORACIC RIBCAGE, CLAVICLES & CORE FRAME
   {
-    const st = zoneStyle('torso', '#38bdf8');
+    const st = zoneStyle('skeletal', '#38bdf8');
     ctx.save();
     ctx.globalAlpha = st.alpha;
     ctx.strokeStyle = st.stroke;
@@ -243,9 +268,26 @@ function drawSeeThroughAnatomy(ctx, cx, s, bulk, options) {
     ctx.restore();
   }
 
-  // 5. ARMS / BRACHIAL & FOREARM CHANNELS
+  // 4b. DERMAL / SUBDERMAL WEAVE & PHOTONIC SKIN MESH
   {
-    const st = zoneStyle('arms', '#f472b6');
+    const st = zoneStyle('dermal', '#c084fc');
+    ctx.save();
+    ctx.globalAlpha = st.alpha;
+    ctx.strokeStyle = st.stroke;
+    ctx.fillStyle = st.fill;
+    ctx.lineWidth = st.width;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    ctx.ellipse(X(0), Y(150), (31 + b * 0.45) * s, 44 * s, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+  }
+
+  // 5. HANDS / BRACHIAL & FOREARM CHANNELS
+  {
+    const st = zoneStyle('hands', '#f472b6');
     ctx.save();
     ctx.globalAlpha = st.alpha;
     ctx.strokeStyle = st.stroke;
@@ -597,18 +639,19 @@ function drawInstalledChromeSchematics(ctx, cx, s, bulk, profile, timeSec) {
 
 function drawCalloutLines(ctx, W, H, effectiveCybs, highlightSlot, previewSlot, timeSec) {
   const slotColors = {
-    head: '#4ade80',
-    face: '#ff3b5c',
-    torso: '#38bdf8',
-    back: '#fb923c',
-    arms: '#f472b6',
+    soul: '#4ade80',
+    head: '#ff3b5c',
+    spine: '#fb923c',
+    dermal: '#c084fc',
+    skeletal: '#38bdf8',
+    hands: '#f472b6',
     legs: '#f5b82e',
   };
 
   for (const [slot, anc] of Object.entries(BODY_ANCHORS)) {
-    const installed = !!effectiveCybs[slot];
-    const isHi = highlightSlot === slot;
-    const isPrev = previewSlot === slot;
+    const installed = isRegionWired(effectiveCybs, slot);
+    const isHi = regionKeyOf(highlightSlot) === slot;
+    const isPrev = regionKeyOf(previewSlot) === slot;
     const ax = anc.x * W;
     const ay = anc.y * (H - 22);
     const edgeX = anc.side === 'left' ? 0 : W;
@@ -664,9 +707,18 @@ export function renderChromeBody(targetCanvas, cybernetics, options = {}) {
     viewMode = 'anatomy',
   } = options;
 
-  const effectiveCybs = { ...(cybernetics || {}) };
-  if (previewCyberId && previewSlot) {
-    effectiveCybs[previewSlot] = previewCyberId;
+  const effectiveCybs = {};
+  for (const [k, v] of Object.entries(cybernetics || {})) {
+    effectiveCybs[k] = Array.isArray(v) ? v.slice() : v;
+  }
+  const hiRegion = regionKeyOf(highlightSlot);
+  const prevRegion = regionKeyOf(previewSlot);
+  if (previewCyberId && prevRegion) {
+    if (Array.isArray(effectiveCybs[prevRegion])) {
+      effectiveCybs[prevRegion] = [...effectiveCybs[prevRegion], previewCyberId];
+    } else {
+      effectiveCybs[prevRegion] = previewCyberId;
+    }
   }
 
   const profile = computeBodyProfile(effectiveCybs, playerStats);
@@ -751,6 +803,7 @@ export function renderChromeBody(targetCanvas, cybernetics, options = {}) {
     if (profile.hasThrusterLegs) { bloom(-24, 340, 42, true); bloom(24, 340, 42, true); }
     if (profile.hasReactiveShield) bloom(0, 138, 46, false);
     if (profile.hasOpticalCloak) bloom(0, 160, 62, false);
+    if (profile.hasInternalCoolant) bloom(0, 145, 72, false);
     ctx.restore();
   }
 

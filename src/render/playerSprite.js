@@ -228,7 +228,15 @@ function buildPlayerCanvas(flags, frame = 0) {
   b.rect(20, 12 + by, 3, 2, P.COAT_3);
 
   // Iconic High Popped LED Tech-Collar!
-  const collarCol = flags.sandevistan ? P.CYAN_2 : flags.cloak ? P.VIOLET_1 : P.CYAN_1;
+  const collarCol = flags.headless
+    ? P.RED_1
+    : flags.overheated
+    ? (frame & 1 ? P.RED_1 : P.ORANGE_1)
+    : flags.sandevistan
+    ? P.CYAN_2
+    : flags.cloak
+    ? P.VIOLET_1
+    : P.CYAN_1;
   b.rect(10, 10 + by, 12, 3, P.COAT_0);
   b.rect(11, 10 + by, 10, 2, P.COAT_2);
   b.rect(11, 11 + by, 10, 1, collarCol);
@@ -293,46 +301,69 @@ function buildPlayerCanvas(flags, frame = 0) {
     }
   }
 
-  // === 5. HEAD, HAIR & OPTICS ===
-  // Cranium & sculpted jaw
-  b.rect(12, 4 + by, 8, 7, P.SKIN_1);
-  b.rect(13, 5 + by, 6, 5, P.SKIN_2);
-  b.rect(13, 10 + by, 6, 1, P.SKIN_0); // chin shade
-
-  // Styled Cyberpunk Undercut Hair
-  b.rect(11, 2 + by, 10, 4, P.HAIR_1);
-  b.rect(12, 2 + by, 8, 2, P.HAIR_2);
-  b.rect(14, 2 + by, 4, 1, P.HAIR_3);
-  b.rect(11, 5 + by, 2, 3, P.HAIR_0); // left sideburn
-  b.rect(19, 5 + by, 2, 3, P.HAIR_0); // right sideburn
-  b.set(12, 4 + by, P.HAIR_1);
-  b.set(18, 4 + by, P.HAIR_1);
-
-  // Cyber-Visor / Smart-Link Optics
-  if (flags.smartOptics) {
-    b.rect(12, 6 + by, 8, 3, P.STEEL_0);
-    b.rect(13, 7 + by, 2, 1, P.RED_1);
-    b.rect(17, 7 + by, 2, 1, P.RED_1);
-    b.set(13, 7 + by, P.WHITE);
-    b.set(17, 7 + by, P.WHITE);
+  // === 5. HEAD, HAIR & OPTICS (OR GORY HEADLESS NECK STUMP IF CRANIUM DETONATED!) ===
+  if (flags.headless) {
+    // Blown-off head: ragged crimson blood-soaked collar & exposed cervical spine stump + sparks
+    b.rect(12, 9 + by, 8, 3, P.RED_0);
+    b.rect(13, 8 + by, 6, 3, P.RED_1);
+    b.rect(15, 7 + by, 2, 3, P.WHITE); // exposed cervical bone / neural spine stub
+    b.set(14, 9 + by, P.RED_2);
+    b.set(17, 9 + by, P.RED_2);
+    // Arterial splatter staining the shoulders & chest
+    b.set(10, 12 + by, P.RED_0);
+    b.set(11, 13 + by, P.RED_1);
+    b.set(20, 12 + by, P.RED_0);
+    b.set(19, 14 + by, P.RED_1);
+    // Sizzling neural sparks above stump
+    b.set(frame & 1 ? 12 : 19, 5 + by, P.GOLD_2);
+    b.set(frame & 1 ? 18 : 13, 6 + by, P.ORANGE_1);
   } else {
-    // Sleek glowing cyan Kiroshi street visor
-    b.rect(12, 6 + by, 8, 2, P.STEEL_0);
-    b.rect(13, 6 + by, 6, 2, P.CYAN_0);
-    b.rect(13, 6 + by, 6, 1, P.CYAN_1);
-    b.rect(14, 6 + by, 2, 1, P.WHITE);
-  }
+    // Cranium & sculpted jaw
+    b.rect(12, 4 + by, 8, 7, P.SKIN_1);
+    b.rect(13, 5 + by, 6, 5, P.SKIN_2);
+    b.rect(13, 10 + by, 6, 1, P.SKIN_0); // chin shade
 
-  // Head Chrome Overlays
-  if (flags.cyberdeck) {
-    // Emerald temple neural jacks
-    b.rect(10, 6 + by, 2, 3, P.GREEN_1);
-    b.rect(20, 6 + by, 2, 3, P.GREEN_1);
-  }
-  if (flags.chrono) {
-    // Subtle violet quantum crown node
-    b.rect(13, 1 + by, 6, 1, P.VIOLET_1);
-    b.set(15, 1 + by, P.CYAN_2);
+    // Styled Cyberpunk Undercut Hair
+    b.rect(11, 2 + by, 10, 4, P.HAIR_1);
+    b.rect(12, 2 + by, 8, 2, P.HAIR_2);
+    b.rect(14, 2 + by, 4, 1, P.HAIR_3);
+    b.rect(11, 5 + by, 2, 3, P.HAIR_0); // left sideburn
+    b.rect(19, 5 + by, 2, 3, P.HAIR_0); // right sideburn
+    b.set(12, 4 + by, P.HAIR_1);
+    b.set(18, 4 + by, P.HAIR_1);
+
+    // Cyber-Visor / Smart-Link Optics
+    if (flags.overheated) {
+      // Overheating warning flicker across optics
+      b.rect(12, 6 + by, 8, 2, P.STEEL_0);
+      b.rect(13, 6 + by, 6, 2, P.RED_0);
+      b.rect(13, 6 + by, 6, 1, frame & 1 ? P.ORANGE_1 : P.RED_1);
+      b.set(15, 6 + by, P.GOLD_2);
+    } else if (flags.smartOptics) {
+      b.rect(12, 6 + by, 8, 3, P.STEEL_0);
+      b.rect(13, 7 + by, 2, 1, P.RED_1);
+      b.rect(17, 7 + by, 2, 1, P.RED_1);
+      b.set(13, 7 + by, P.WHITE);
+      b.set(17, 7 + by, P.WHITE);
+    } else {
+      // Sleek glowing cyan Kiroshi street visor
+      b.rect(12, 6 + by, 8, 2, P.STEEL_0);
+      b.rect(13, 6 + by, 6, 2, P.CYAN_0);
+      b.rect(13, 6 + by, 6, 1, P.CYAN_1);
+      b.rect(14, 6 + by, 2, 1, P.WHITE);
+    }
+
+    // Head Chrome Overlays
+    if (flags.cyberdeck) {
+      // Emerald temple neural jacks
+      b.rect(10, 6 + by, 2, 3, P.GREEN_1);
+      b.rect(20, 6 + by, 2, 3, P.GREEN_1);
+    }
+    if (flags.chrono) {
+      // Subtle violet quantum crown node
+      b.rect(13, 1 + by, 6, 1, P.VIOLET_1);
+      b.set(15, 1 + by, P.CYAN_2);
+    }
   }
 
   b.applyOutline(P.OUT);
@@ -358,6 +389,8 @@ export function getPlayerSprite32(game, timeSec = 0) {
     chrono: game.hasCyber('chrono_tether'),
     hasBlade: !!p.equipment?.mainHand,
     hasRanged: !!p.equipment?.ranged,
+    overheated: !!(game.isPlayerOverheated && game.isPlayerOverheated()),
+    headless: !!p.headBlown,
   };
   const frame = p.isMoving
     ? (Math.sin(p.walkCycle || 0) >= 0 ? 2 : 3)

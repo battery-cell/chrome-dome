@@ -72,15 +72,21 @@ export function resolveAttack({
   ignoreDVFraction = 0,
   guaranteedCrit = false,
 }) {
-  const agiMod = statMod(attacker.stats.AGI);
-  const strMod = statMod(attacker.stats.STR);
-  const effectiveDV = Math.round(defender.getDV() * (1 - clamp(ignoreDVFraction, 0, 1)));
-  const effectiveAV = Math.max(0, defender.getAV());
+  const agiMod = statMod(attacker.stats?.AGI || 14);
+  const strMod = statMod(attacker.stats?.STR || 14);
+  const rawDV = typeof defender.getDV === 'function' ? defender.getDV() : (defender.baseDV ?? 6);
+  const rawAV = typeof defender.getAV === 'function' ? defender.getAV() : (defender.baseAV ?? 2);
+  const effectiveDV = Math.round(rawDV * (1 - clamp(ignoreDVFraction, 0, 1)));
+  const effectiveAV = Math.max(0, rawAV);
+
+  const blindPenalty = (attacker.statuses?.blind || 0) > 0 ? 6 : 0;
+  const markedCrit = (defender.statuses?.marked || 0) > 0 ? 35 : 0;
+  const markedPV = (defender.statuses?.marked || 0) > 0 ? 4 : 0;
 
   const d20 = rng.int(1, 20);
-  const critThreshold = Math.max(15, 20 - Math.floor(bonusCritChance / 5));
+  const critThreshold = Math.max(15, 20 - Math.floor((bonusCritChance + markedCrit) / 5));
   const isCrit = guaranteedCrit || d20 >= critThreshold;
-  const hitRoll = d20 + agiMod + (weapon.accuracy || 0) + bonusHit;
+  const hitRoll = d20 + agiMod + (weapon.accuracy || 0) + bonusHit - blindPenalty;
 
   if (!isCrit && hitRoll < effectiveDV) {
     return {
@@ -102,7 +108,7 @@ export function resolveAttack({
     const cap = weapon.pvCap ?? basePV + 5;
     basePV = Math.min(cap, basePV + Math.max(0, scaleStat));
   }
-  const totalPV = basePV + bonusPV;
+  const totalPV = basePV + bonusPV + markedPV;
 
   // Neural/ICE attacks bypass physical AV and test against WILL-based firewall
   const defenseAV =
