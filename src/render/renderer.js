@@ -624,6 +624,28 @@ export class CanvasRenderer {
       }
     }
 
+    // 8c. Mission Target Beacons (pulsing reticle ring + tag for Rescue/Steal/Kill/Kidnap on this floor!)
+    if (game.getActiveMissionsForFloor && game.getMissionTargetPosInSector) {
+      const floorMissions = game.getActiveMissionsForFloor(sec.wx, sec.wy, sec.depth);
+      for (const m of floorMissions) {
+        const pos = game.getMissionTargetPosInSector(m, sec);
+        if (!pos) continue;
+        const cx = pos.fx * ts;
+        const cy = pos.fy * ts;
+        const pulse = 1 + 0.14 * Math.sin(timeSec * 6.5);
+        ctx.save();
+        ctx.strokeStyle = pos.color;
+        ctx.lineWidth = 2.4;
+        ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.arc(cx, cy, ts * 0.56 * pulse, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        this.drawMicroTag(ctx, cx, (pos.fy - 0.65) * ts, pos.label, pos.color);
+        ctx.restore();
+      }
+    }
+
     // 9. Player (smooth continuous float coords + Lunge, Recoil, Jump-Arc & Hit-Flash!)
     const pOff = this.getActorVisualOffset('player', ts);
     const pDrawX = (pfx - 0.5) * ts + pOff.ox;
@@ -683,36 +705,88 @@ export class CanvasRenderer {
       ctx.restore();
     }
 
-    // 10. Targeting Reticles & Hover Corner Brackets
+    // 10. Smart Ability Targeting Preview (Range Ring, Live Cone Wedge, Locked-On Enemy Reticle & Clamped AoE!)
     if (this.targeting) {
       const t = this.targeting;
-      const px = game.player.x * ts + ts / 2;
-      const py = game.player.y * ts + ts / 2;
+      const px = pfx * ts;
+      const py = pfy * ts;
+      const col = t.color || '#22d3ee';
+      ctx.save();
       if (t.range) {
-        ctx.strokeStyle = t.color || 'rgba(34, 211, 238, 0.6)';
-        ctx.lineWidth = 2;
+        ctx.strokeStyle = col;
+        ctx.globalAlpha = 0.55;
+        ctx.lineWidth = 1.8;
         ctx.setLineDash([7, 5]);
         ctx.beginPath();
         ctx.arc(px, py, (t.range + 0.5) * ts, 0, Math.PI * 2);
         ctx.stroke();
         ctx.setLineDash([]);
+        ctx.globalAlpha = 1;
       }
-      if (this.hoverTile) {
-        const line = bresenhamLine(game.player.x, game.player.y, this.hoverTile.x, this.hoverTile.y);
-        ctx.fillStyle = 'rgba(34, 211, 238, 0.18)';
-        for (let i = 1; i < line.length; i++) {
-          ctx.fillRect(line[i].x * ts + 2, line[i].y * ts + 2, ts - 4, ts - 4);
-        }
-        if (t.aoeRadius) {
-          ctx.fillStyle = 'rgba(251, 146, 60, 0.14)';
+
+      if (Number.isFinite(t.coneAngle) && Number.isFinite(t.coneHalfAngle)) {
+        // Directional cone wedge preview (Plasma Vent, Thermal Garrote)
+        const rPx = (t.range + 0.4) * ts;
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.arc(px, py, rPx, t.coneAngle - t.coneHalfAngle, t.coneAngle + t.coneHalfAngle);
+        ctx.closePath();
+        ctx.fillStyle = col;
+        ctx.globalAlpha = 0.22;
+        ctx.fill();
+        ctx.globalAlpha = 0.85;
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 2.2;
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      } else if (t.lockedActor && t.lockedActor.hp > 0) {
+        // Smart-locked hostile reticle + dashed trajectory line!
+        const ex = (Number.isFinite(t.lockedActor.fx) ? t.lockedActor.fx : t.lockedActor.x + 0.5) * ts;
+        const ey = (Number.isFinite(t.lockedActor.fy) ? t.lockedActor.fy : t.lockedActor.y + 0.5) * ts;
+        ctx.strokeStyle = col;
+        ctx.lineWidth = 2.2;
+        ctx.setLineDash([6, 4]);
+        ctx.beginPath();
+        ctx.moveTo(px, py);
+        ctx.lineTo(ex, ey);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        const pulse = 1 + 0.14 * Math.sin(timeSec * 10);
+        ctx.beginPath();
+        ctx.arc(ex, ey, ts * 0.54 * pulse, 0, Math.PI * 2);
+        ctx.stroke();
+        this.drawCornerBracket(ctx, t.lockedActor.x * ts, t.lockedActor.y * ts, ts, col);
+        this.drawMicroTag(ctx, ex, ey - ts * 0.72, `LOCKED: ${t.lockedActor.name.slice(0, 16)}`, col);
+      } else {
+        const dest = t.snapTile || this.hoverTile;
+        if (dest) {
+          const dxPx = (dest.x + 0.5) * ts;
+          const dyPx = (dest.y + 0.5) * ts;
+          ctx.strokeStyle = t.valid === false ? '#ff3b5c' : col;
+          ctx.lineWidth = 2;
+          ctx.setLineDash([5, 4]);
           ctx.beginPath();
-          ctx.arc(this.hoverTile.x * ts + ts / 2, this.hoverTile.y * ts + ts / 2, (t.aoeRadius + 0.5) * ts, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.strokeStyle = t.color || '#fb923c';
-          ctx.lineWidth = 2.4;
+          ctx.moveTo(px, py);
+          ctx.lineTo(dxPx, dyPx);
           ctx.stroke();
+          ctx.setLineDash([]);
+          this.drawCornerBracket(ctx, dest.x * ts, dest.y * ts, ts, t.valid === false ? '#ff3b5c' : col);
+          if (t.aoeRadius) {
+            ctx.fillStyle = col;
+            ctx.globalAlpha = 0.16;
+            ctx.beginPath();
+            ctx.arc(dxPx, dyPx, (t.aoeRadius + 0.5) * ts, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.globalAlpha = 0.9;
+            ctx.strokeStyle = col;
+            ctx.lineWidth = 2.2;
+            ctx.stroke();
+            ctx.globalAlpha = 1;
+          }
         }
       }
+      ctx.restore();
     }
 
     if (this.hoverTile && this.hoverTile.x >= 0 && this.hoverTile.x < sec.width && this.hoverTile.y >= 0 && this.hoverTile.y < sec.height) {
@@ -1338,6 +1412,30 @@ export function renderMinimap(canvas, game) {
     if (!vis) continue;
     ctx.fillStyle = en.isAlly ? '#34d399' : en.isBoss ? '#fbbf24' : '#f43f5e';
     ctx.fillRect(Math.floor(en.x * cw) - 1, Math.floor(en.y * ch) - 1, Math.ceil(cw) + 2, Math.ceil(ch) + 2);
+  }
+
+  // Pulsing Fixer GPS Mission Target Beacons on Minimap (visible even in fog!)
+  if (game.getActiveMissionsForFloor && game.getMissionTargetPosInSector) {
+    const floorMissions = game.getActiveMissionsForFloor(sec.wx, sec.wy, sec.depth);
+    for (const m of floorMissions) {
+      const pos = game.getMissionTargetPosInSector(m, sec);
+      if (!pos) continue;
+      const mx = pos.x * cw + cw / 2;
+      const my = pos.y * ch + ch / 2;
+      ctx.save();
+      ctx.fillStyle = pos.color;
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(mx, my - 5);
+      ctx.lineTo(mx + 5, my);
+      ctx.lineTo(mx, my + 5);
+      ctx.lineTo(mx - 5, my);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
   }
 
   ctx.fillStyle = '#ffffff';

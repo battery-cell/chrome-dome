@@ -30,8 +30,8 @@ import {
 } from '../data/items.js';
 import { ALLY_DRONES } from '../data/enemies.js';
 import { FACTIONS, areFactionsHostile } from '../data/factions.js';
-import { ARCHETYPES, PERKS, SKILLS, getTraitById, resolveTraitIds } from '../data/classes.js';
-import { BIOMES, WORLD_WIDTH, WORLD_HEIGHT, createWorldMap, generateContracts, generateRepeatableContract, getBuildingProfile, getLayerName } from '../data/world.js';
+import { ARCHETYPES, PERKS, getTraitById, resolveTraitIds } from '../data/classes.js';
+import { BIOMES, WORLD_WIDTH, WORLD_HEIGHT, MISSION_TYPE_META, createWorldMap, generateContracts, generateRepeatableContract, getBuildingProfile, getLayerName } from '../data/world.js';
 import { NPC_DEFINITIONS, getNpcById, getNpcScheduleEntry, formatCityTime, getGuardProfile } from '../data/npcs.js';
 import { TILES, getTileInfo } from '../world/tiles.js';
 import {
@@ -105,19 +105,24 @@ export class Game {
     const traitIds = resolveTraitIds(traitInput);
     const traitDefs = traitIds.map((id) => getTraitById(id)).filter(Boolean);
 
-    const stats = { ...arch.stats };
+    const stats = {
+      STR: arch.stats.STR || 14,
+      AGI: arch.stats.AGI || 14,
+      TOU: arch.stats.TOU || 14,
+      INT: arch.stats.INT || 14,
+    };
     let bonusEddies = 0;
     let bonusAmmo = 0;
-    let bonusLicense = 0;
     let bonusQuickness = 0;
     let bonusMaxHeat = 0;
-    let bonusHeatCool = 0;
     const startMods = [];
 
     for (const tr of traitDefs) {
       const eff = tr.effect || {};
       if (eff.stats) {
-        for (const [k, v] of Object.entries(eff.stats)) stats[k] += v;
+        for (const [k, v] of Object.entries(eff.stats)) {
+          if (k in stats) stats[k] += v;
+        }
       }
       if (eff.rep) {
         for (const [k, v] of Object.entries(eff.rep)) {
@@ -126,10 +131,8 @@ export class Game {
       }
       if (eff.eddies) bonusEddies += eff.eddies;
       if (eff.ammo) bonusAmmo += eff.ammo;
-      if (eff.license) bonusLicense += eff.license;
       if (eff.quickness) bonusQuickness += eff.quickness;
       if (eff.maxHeat) bonusMaxHeat += eff.maxHeat;
-      if (eff.heatCool) bonusHeatCool += eff.heatCool;
       if (eff.startMod) startMods.push(eff.startMod);
     }
 
@@ -160,15 +163,12 @@ export class Game {
       xp: 0,
       nextXp: 340,
       statPoints: 0,
-      skillPoints: 1,
       stats,
-      skills: [...arch.startSkills],
       eddies: Math.max(0, 75 + bonusEddies),
       ammo: Math.max(0, 32 + bonusAmmo),
-      licenseCap: arch.startLicense + bonusLicense,
       baseQuickness: 100 + bonusQuickness,
-      baseMaxHeat: 100 + bonusMaxHeat,
-      baseHeatCool: Math.max(1, 2 + bonusHeatCool),
+      baseMaxHeat: Math.max(60, 100 + bonusMaxHeat),
+      baseHeatCool: 2,
       energy: 1000,
       hp: 0,
       maxHp: 0,
@@ -260,7 +260,7 @@ export class Game {
 
   attachPlayerMethods(p) {
     p.getAV = () => this.getPlayerAV(p);
-    p.getDV = () => this.getPlayerDV(p);
+    p.getStat = (k) => this.getPlayerStat(k, p);
   }
 
   // === DERIVED PLAYER STATS ===
@@ -412,6 +412,16 @@ export class Game {
       sec.npcs = sec.npcs.filter((n) => n !== npc && n.uid !== npc.uid);
     }
 
+    if (npc.missionRole === 'rescue') {
+      const m = this.contracts?.find((c) => c.id === npc.missionId);
+      if (m && !m.completed && !m.failed) {
+        m.failed = true;
+        this.addLog(`MISSION FAILED: Captive ${npc.name} was killed before extraction!`, 'danger');
+        this.emit({ type: 'floatText', x: npc.x, y: npc.y, text: 'MISSION FAILED!', color: '#ff1f44' });
+      }
+      return;
+    }
+
     if (npc.role === 'ripperdoc') {
       // Venerated by the whole Sprawl: killing a Ripperdoc costs -250 Rep with EVERY faction!
       for (const fid of Object.keys(this.factions)) {
@@ -448,10 +458,6 @@ export class Game {
     return TOTAL_CYBER_SLOTS;
   }
 
-  hasSkill(id, p = this.player) {
-    return p.skills.includes(id);
-  }
-
   getPlayerTraits(p = this.player) {
     if (!p) return [];
     const ids = Array.isArray(p.traits) ? p.traits : p.perkId ? resolveTraitIds([p.perkId]) : [];
@@ -464,14 +470,10 @@ export class Game {
     return ids.includes(id);
   }
 
-  getPlayerHeatCoolRate(p = this.player, includeWater = true) {
+  // Strictly 2 Heat/s natural unupgradable dissipation + installed Cyberware ONLY!
+  getPlayerHeatCoolRate(p = this.player) {
     if (!p) return 2;
-    let coolRate = p.baseHeatCool ?? 2;
-    if (this.hasSkill('thermal_sink', p)) coolRate += 3;
-    if (this.hasSkill('chrome_tolerance', p)) coolRate += 2;
-    for (const eq of Object.values(p.equipment || {})) {
-      if (eq?.heatCoolBonus) coolRate += eq.heatCoolBonus;
-    }
+    let coolRate = 2;
     for (const cyb of this.getInstalledCyberDefs(p)) {
       if (cyb.passive?.heatCool) coolRate += cyb.passive.heatCool;
     }
@@ -480,10 +482,6 @@ export class Game {
     const hasGovernor = this.hasCyber('internal_coolant', p);
     if (!hasGovernor && coolRate > 0) {
       coolRate = Math.max(0.5, Math.round(coolRate * hs.coolMult * 2) / 2);
-    }
-    const sec = this.currentSector;
-    if (includeWater && sec && sec.tiles[p.y * sec.width + p.x] === TILES.WATER) {
-      coolRate += 6;
     }
     return coolRate;
   }
@@ -495,13 +493,21 @@ export class Game {
     }
     for (const eq of Object.values(p.equipment)) {
       if (!eq) continue;
-      if (statKey === 'WIL' && eq.wilBonus) val += eq.wilBonus;
+      if (statKey === 'INT' && eq.intBonus) val += eq.intBonus;
     }
     return val;
   }
 
+  // TOU (Toughness) provides % Damage Resistance (2% per point above 10, up to 45%)
+  getPlayerResistance(p = this.player) {
+    if (!p) return 0;
+    const tou = this.getPlayerStat('TOU', p);
+    return clamp(Math.max(0, (tou - 10) * 2), 0, 45);
+  }
+
   getPlayerAV(p = this.player) {
-    let av = 1;
+    const tou = this.getPlayerStat('TOU', p);
+    let av = 1 + Math.max(0, Math.floor((tou - 14) / 3));
     for (const eq of Object.values(p.equipment)) {
       if (eq && eq.kind === 'armor') av += eq.av || 0;
     }
@@ -511,8 +517,7 @@ export class Game {
     for (const tr of this.getPlayerTraits(p)) {
       if (tr.effect?.av) av += tr.effect.av;
     }
-    if (this.hasSkill('heavy_plating', p)) av += 2;
-    if ((p.statuses?.berserk || 0) > 0) av += 4;
+    if ((p.statuses?.berserk || 0) > 0) av += 5;
     if ((p.statuses?.ballisticLock || 0) > 0) av += 6;
     return Math.max(0, av - (p.armorShredded || 0));
   }
@@ -526,8 +531,8 @@ export class Game {
     if (!p) {
       return {
         ratio: 0, tier: 'nominal', label: 'NOMINAL', color: '#38bdf8',
-        overheated: false, inTorpor: false, dvPenalty: 0, qnPenalty: 0,
-        hitPenalty: 0, pvBonus: 0, moveMult: 1, cdMult: 1, damageMult: 1, coolMult: 1,
+        overheated: false, inTorpor: false, qnPenalty: 0,
+        pvBonus: 0, moveMult: 1, cdMult: 1, damageMult: 1, coolMult: 1,
       };
     }
     const maxH = Math.max(1, p.maxHeat || 100);
@@ -538,9 +543,7 @@ export class Game {
     let tier = 'nominal';
     let label = 'NOMINAL';
     let color = '#38bdf8';
-    let dvPenalty = 0;
     let qnPenalty = 0;
-    let hitPenalty = 0;
     let pvBonus = 0;
     let moveMult = 1.0;
     let cdMult = 1.0;
@@ -551,9 +554,7 @@ export class Game {
       tier = 'overheat';
       label = 'OVERHEAT!';
       color = '#ff1f44';
-      dvPenalty = 4;
       qnPenalty = 35;
-      hitPenalty = 2;
       pvBonus = 0;
       moveMult = 0.72;
       cdMult = 1.4;
@@ -563,9 +564,7 @@ export class Game {
       tier = 'critical';
       label = 'CRITICAL';
       color = '#ff4d2e';
-      dvPenalty = 3;
       qnPenalty = 25;
-      hitPenalty = 2;
       pvBonus = 1;
       moveMult = 0.8;
       cdMult = 1.28;
@@ -575,9 +574,7 @@ export class Game {
       tier = 'warm';
       label = 'WARM';
       color = '#f5b82e';
-      dvPenalty = 1;
       qnPenalty = 10;
-      hitPenalty = 0;
       pvBonus = 1;
       moveMult = 0.92;
       cdMult = 1.12;
@@ -593,9 +590,7 @@ export class Game {
     }
 
     if (inTorpor) {
-      dvPenalty = Math.max(dvPenalty, 6);
       qnPenalty = Math.max(qnPenalty, 55);
-      hitPenalty = Math.max(hitPenalty, 3);
       moveMult = Math.min(moveMult, 0.55);
       cdMult = Math.max(cdMult, 1.65);
       damageMult = Math.min(damageMult, 0.75);
@@ -608,9 +603,7 @@ export class Game {
       color,
       overheated,
       inTorpor,
-      dvPenalty,
       qnPenalty,
-      hitPenalty,
       pvBonus,
       moveMult,
       cdMult,
@@ -619,33 +612,13 @@ export class Game {
     };
   }
 
-  getPlayerDV(p = this.player) {
-    let dv = 6 + statMod(this.getPlayerStat('AGI', p));
-    for (const eq of Object.values(p.equipment)) {
-      if (eq && eq.kind === 'armor') dv += eq.dv || 0;
-    }
-    for (const cyb of this.getInstalledCyberDefs(p)) {
-      if (cyb.passive?.dv) dv += cyb.passive.dv;
-    }
-    for (const tr of this.getPlayerTraits(p)) {
-      if (tr.effect?.dv) dv += tr.effect.dv;
-    }
-    if (this.hasSkill('reflex_dodge', p)) dv += 3;
-    if (p.statuses.sandevistan > 0 && !(p.statuses.torpor > 0)) dv += 4;
-    if (p.statuses.cloak > 0) dv += 4;
-    if (p.statuses.empStun > 0) dv -= 4;
-    dv -= this.getPlayerHeatState(p).dvPenalty;
-    return Math.max(2, dv);
-  }
-
   getPlayerQuickness(p = this.player) {
     const hs = this.getPlayerHeatState(p);
     if (p.statuses.sandevistan > 0 && !hs.inTorpor && !hs.overheated) return 260;
-    let qn = p.baseQuickness;
+    let qn = p.baseQuickness + statMod(this.getPlayerStat('AGI', p)) * 5;
     for (const cyb of this.getInstalledCyberDefs(p)) {
       if (cyb.passive?.quickness) qn += cyb.passive.quickness;
     }
-    if (this.hasSkill('chrome_tolerance', p)) qn += 12;
     if (p.statuses.stim > 0) qn += 45;
     if (this.hasCyber('biomonitor', p) && p.hp <= p.maxHp * 0.5) qn += 40;
     qn = Math.max(45, qn - hs.qnPenalty);
@@ -653,7 +626,7 @@ export class Game {
   }
 
   getPlayerMoveSpeed(p = this.player) {
-    let ms = 100;
+    let ms = 100 + statMod(this.getPlayerStat('AGI', p)) * 5;
     for (const eq of Object.values(p.equipment)) {
       if (eq?.moveSpeed) ms += eq.moveSpeed;
     }
@@ -663,7 +636,6 @@ export class Game {
     for (const tr of this.getPlayerTraits(p)) {
       if (tr.effect?.moveSpeed) ms += tr.effect.moveSpeed;
     }
-    if (this.hasSkill('reflex_dodge', p)) ms += 10;
     ms = Math.max(45, Math.round(ms * this.getPlayerHeatState(p).moveMult));
     return ms;
   }
@@ -691,22 +663,139 @@ export class Game {
     return list;
   }
 
+  /**
+   * Smart real-time cursor target resolver for Cyberware abilities.
+   * Snaps enemy abilities to the hostile nearest the cursor, clamps tile jumps/spawns to range,
+   * and computes live cone angles for directional exhaust/whip abilities.
+   */
+  resolveSmartAbilityTarget(ab, aimWorldX, aimWorldY) {
+    const p = this.player;
+    const sec = this.currentSector;
+    if (!ab || !p || !sec) return { x: p?.x ?? 0, y: p?.y ?? 0, valid: false, mode: 'self' };
+
+    const pfx = Number.isFinite(p.fx) ? p.fx : p.x + 0.5;
+    const pfy = Number.isFinite(p.fy) ? p.fy : p.y + 0.5;
+    const ax = Number.isFinite(aimWorldX) ? aimWorldX : pfx + Math.cos(p.aimAngle || 0) * 3;
+    const ay = Number.isFinite(aimWorldY) ? aimWorldY : pfy + Math.sin(p.aimAngle || 0) * 3;
+    const range = ab.range || 6;
+
+    if (ab.targetMode === 'self' || (ab.id === 'chrono_anchor' && p.chronoAnchor)) {
+      return { x: p.x, y: p.y, valid: true, mode: 'self' };
+    }
+
+    if (ab.targetMode === 'cone') {
+      const angle = Math.atan2(ay - pfy, ax - pfx);
+      const tx = clamp(Math.round(p.x + Math.cos(angle) * range), 1, sec.width - 2);
+      const ty = clamp(Math.round(p.y + Math.sin(angle) * range), 1, sec.height - 2);
+      return {
+        x: tx,
+        y: ty,
+        angle,
+        coneHalfAngle: ab.coneHalfAngle || 0.7,
+        valid: true,
+        mode: 'cone',
+      };
+    }
+
+    const findBestEnemyInRange = (maxCursorDist = Infinity) => {
+      let best = null;
+      let bestScore = Infinity;
+      for (const en of sec.enemies || []) {
+        if (en.hp <= 0 || en.isAlly) continue;
+        if (distChebyshev(p.x, p.y, en.x, en.y) > range) continue;
+        const idx = en.y * sec.width + en.x;
+        if (sec.visible[idx] !== 1 && !(p.statuses?.ping > 0)) continue;
+        const ex = Number.isFinite(en.fx) ? en.fx : en.x + 0.5;
+        const ey = Number.isFinite(en.fy) ? en.fy : en.y + 0.5;
+        const cursorDist = Math.hypot(ex - ax, ey - ay);
+        if (cursorDist > maxCursorDist) continue;
+        if (cursorDist < bestScore) {
+          bestScore = cursorDist;
+          best = en;
+        }
+      }
+      return best;
+    };
+
+    if (ab.targetMode === 'enemy') {
+      const snapped = findBestEnemyInRange(3.2) || findBestEnemyInRange(Infinity);
+      if (snapped) {
+        return { x: snapped.x, y: snapped.y, lockedActor: snapped, valid: true, mode: 'enemy' };
+      }
+      return {
+        x: clamp(Math.floor(ax), 0, sec.width - 1),
+        y: clamp(Math.floor(ay), 0, sec.height - 1),
+        lockedActor: null,
+        valid: false,
+        mode: 'enemy',
+      };
+    }
+
+    if (ab.targetMode === 'any') {
+      // Mag-Grapple: snap to hostile near cursor (2.4t magnet) to yank & stun, otherwise zip to clamped tile!
+      const snappedEnemy = findBestEnemyInRange(2.4);
+      if (snappedEnemy) {
+        return { x: snappedEnemy.x, y: snappedEnemy.y, lockedActor: snappedEnemy, valid: true, mode: 'enemy' };
+      }
+      const dx = ax - pfx;
+      const dy = ay - pfy;
+      const d = Math.hypot(dx, dy) || 1;
+      const clampedDist = Math.min(d, range);
+      const tx = clamp(Math.floor(pfx + (dx / d) * clampedDist), 1, sec.width - 2);
+      const ty = clamp(Math.floor(pfy + (dy / d) * clampedDist), 1, sec.height - 2);
+      return { x: tx, y: ty, lockedActor: null, valid: true, mode: 'tile' };
+    }
+
+    // Tile placement / jump abilities (Rocket Slam, Phantom Vault, Drone Bay): clamp to range & snap to nearest walkable tile!
+    const dx = ax - pfx;
+    const dy = ay - pfy;
+    const d = Math.hypot(dx, dy);
+    const clampedDist = d > 0.01 ? Math.min(d, range) : 1;
+    const cx = d > 0.01 ? pfx + (dx / d) * clampedDist : pfx + 1;
+    const cy = d > 0.01 ? pfy + (dy / d) * clampedDist : pfy;
+    const rawTx = clamp(Math.floor(cx), 1, sec.width - 2);
+    const rawTy = clamp(Math.floor(cy), 1, sec.height - 2);
+
+    if (this.isWalkable(rawTx, rawTy, sec) && distChebyshev(p.x, p.y, rawTx, rawTy) <= range) {
+      return { x: rawTx, y: rawTy, valid: true, mode: 'tile' };
+    }
+
+    let bestTile = null;
+    let bestTileDist = Infinity;
+    for (let oy = -2; oy <= 2; oy++) {
+      for (let ox = -2; ox <= 2; ox++) {
+        const tx = rawTx + ox;
+        const ty = rawTy + oy;
+        if (tx < 1 || tx >= sec.width - 1 || ty < 1 || ty >= sec.height - 1) continue;
+        if (distChebyshev(p.x, p.y, tx, ty) > range) continue;
+        if (!this.isWalkable(tx, ty, sec)) continue;
+        const td = Math.hypot(tx + 0.5 - cx, ty + 0.5 - cy);
+        if (td < bestTileDist) {
+          bestTileDist = td;
+          bestTile = { x: tx, y: ty };
+        }
+      }
+    }
+    if (bestTile) {
+      return { x: bestTile.x, y: bestTile.y, valid: true, mode: 'tile' };
+    }
+    return { x: rawTx, y: rawTy, valid: false, mode: 'tile' };
+  }
+
   recalcPlayerStats(p = this.player, fillVitals = false) {
     const tou = this.getPlayerStat('TOU', p);
     const intel = this.getPlayerStat('INT', p);
-    const wil = this.getPlayerStat('WIL', p);
 
     let maxHp = 48 + (tou - 10) * 4 + (p.level - 1) * (12 + Math.max(2, statMod(tou) * 2));
     let maxShield = 0;
     let maxRam = 6 + Math.max(0, statMod(intel) * 2);
-    let maxHeat = p.baseMaxHeat + Math.max(0, statMod(wil) * 5);
+    let maxHeat = p.baseMaxHeat;
 
     for (const eq of Object.values(p.equipment)) {
       if (!eq) continue;
       if (eq.hpBonus) maxHp += eq.hpBonus;
       if (eq.shieldBonus) maxShield += eq.shieldBonus;
       if (eq.ramBonus) maxRam += eq.ramBonus;
-      if (eq.maxHeatBonus) maxHeat += eq.maxHeatBonus;
     }
     for (const cyb of this.getInstalledCyberDefs(p)) {
       if (cyb.passive?.maxHp) maxHp += cyb.passive.maxHp;
@@ -714,10 +803,6 @@ export class Game {
       if (cyb.passive?.maxRam) maxRam += cyb.passive.maxRam;
       if (cyb.passive?.maxHeat) maxHeat += cyb.passive.maxHeat;
     }
-    if (this.hasSkill('heavy_plating', p)) maxHp += 24;
-    if (this.hasSkill('net_breach', p)) maxRam += 8;
-    if (this.hasSkill('thermal_sink', p)) maxHeat += 25;
-    if (this.hasSkill('chrome_tolerance', p)) maxHeat += 20;
     let maxHpMult = 1.0;
     for (const tr of this.getPlayerTraits(p)) {
       if (tr.effect?.maxHp) maxHp += tr.effect.maxHp;
@@ -796,6 +881,13 @@ export class Game {
       this.unlockBuildingFloor(wx, wy, depth);
     }
 
+    // Fixer Lift Keycode: active missions targeting a floor of this district unlock that floor on the lobby lift!
+    for (const m of this.contracts || []) {
+      if (!m.completed && !m.failed && !m.claimed && m.location?.wx === wx && m.location?.wy === wy && m.location?.depth >= 2) {
+        this.unlockBuildingFloor(wx, wy, m.location.depth);
+      }
+    }
+
     // If player bribed the entrance guards for this building, disable FL-02 laser grids!
     if (depth === 2 && this.buildingBribed?.[`${wx},${wy}`]) {
       for (let i = 0; i < sec.tiles.length; i++) {
@@ -854,14 +946,17 @@ export class Game {
       this.player.hp = this.player.maxHp;
       this.player.shield = this.player.maxShield;
       this.player.ram = this.player.maxRam;
-      this.player.heat = 0;
-      this.player.statuses = {};
+      this.player.statuses.bleed = 0;
+      this.player.statuses.burn = 0;
+      this.player.statuses.empStun = 0;
       if (!options.silentLog) {
-        this.addLog(`Entered ${sec.name}. Vitals stabilized and cyberware cooled.`, 'heal');
+        this.addLog(`Entered ${sec.name}. Vitals stabilized.`, 'heal');
       }
     } else if (!options.silentLog) {
       this.addLog(`Entered ${sec.name} [Threat Tier ${sec.tier}].`, 'system');
     }
+
+    this.ensureSectorMissionTargets(sec);
 
     this.updateFOV();
     if (!options.preserveElevator) {
@@ -919,7 +1014,13 @@ export class Game {
     this.cityMinutes += mins;
     this.turn += Math.max(1, Math.round(hours * 4));
     const p = this.player;
-    p.heat = 0;
+    const elapsedSec = mins * 60;
+    const coolRate = this.getPlayerHeatCoolRate(p);
+    p.heat = Math.max(0, p.heat - elapsedSec * coolRate);
+    if (p.heat < p.maxHeat) {
+      p.statuses.overheat = 0;
+      p.statuses.torpor = 0;
+    }
     p.ram = p.maxRam;
     p.shield = p.maxShield;
     for (const k of Object.keys(p.cooldowns)) {
@@ -1016,6 +1117,9 @@ export class Game {
 
   talkToNpc(npcOrId) {
     const isObj = npcOrId && typeof npcOrId === 'object';
+    if (isObj && npcOrId.missionRole === 'rescue') {
+      return this.completeRescueMission(npcOrId);
+    }
     if (isObj && npcOrId.isFactionNpc) {
       const bark = npcOrId.ambientBark || 'Keep moving, runner.';
       npcOrId.speechText = bark;
@@ -1129,9 +1233,8 @@ export class Game {
     const prof = getGuardProfile(guard.guardBiome);
     const req = guard.intimidateReq || 16;
     const str = this.getPlayerStat('STR');
-    const ego = this.getPlayerStat('EGO');
     const cybCount = this.getInstalledCyberDefs().length;
-    const success = str >= req || ego >= req || cybCount >= 3 || this.player.level >= (sec.tier || 1) + 2;
+    const success = str >= req || cybCount >= 3 || this.player.level >= (sec.tier || 1) + 2;
     if (success) {
       this.markBuildingGuardsCleared(sec);
       guard.speechText = 'Alright, alright—go on in...';
@@ -1143,7 +1246,7 @@ export class Game {
     guard.warningLevel = Math.min(2, (guard.warningLevel || 0) + 1);
     guard.speechText = 'Ha! Bugger off, rookie!';
     guard.speechTimer = 3.0;
-    this.addLog(`${guard.name} wasn't intimidated (Need STR/EGO ${req}+ or 3+ Chrome).`, 'warn');
+    this.addLog(`${guard.name} wasn't intimidated (Need STR ${req}+ or 3+ Chrome).`, 'warn');
     this.emit({ type: 'sound', name: 'guard_bark' });
     return { ok: false, message: prof.intimidateFail };
   }
@@ -1286,14 +1389,16 @@ export class Game {
       const secVisited = !!this.sectors[sectorKey(this.currentWx, this.currentWy, layer.depth)];
       const existingSec = this.sectors[sectorKey(this.currentWx, this.currentWy, layer.depth)];
       const cleared = existingSec && !existingSec.safe && existingSec.enemies.filter((e) => e.hp > 0 && this.isHostileToPlayer(e)).length === 0;
+      const floorMissions = this.getActiveMissionsForFloor(this.currentWx, this.currentWy, layer.depth);
       return {
         ...layer,
         isCurrent,
-        unlocked,
+        unlocked: unlocked || floorMissions.length > 0,
         factionAccess,
         visited: secVisited,
         cleared: !!cleared,
-        reason: unlocked ? '' : `Reach via Floor ${layer.depth - 1} Express Lift (or gain Neutral standing with ${building.guardFaction}) to unlock`,
+        missions: floorMissions,
+        reason: unlocked || floorMissions.length > 0 ? '' : `Reach via Floor ${layer.depth - 1} Express Lift (or gain Neutral standing with ${building.guardFaction}) to unlock`,
       };
     });
   }
@@ -1398,10 +1503,6 @@ export class Game {
         ev.lastFloorTick = dispDepth;
         this.emit({ type: 'sound', name: 'scan' });
       }
-      // Cool player cyberware slightly while waiting inside the elevator!
-      if (this.player.heat > 0) {
-        this.player.heat = Math.max(0, this.player.heat - dt * 4);
-      }
 
       if (ev.timer >= ev.phaseDuration) {
         // Preserve player's relative position inside the 3x3 cab across floor arrival!
@@ -1461,14 +1562,11 @@ export class Game {
     p.hp = p.maxHp;
     p.shield = p.maxShield;
     p.ram = p.maxRam;
-    p.heat = 0;
     p.statuses.bleed = 0;
     p.statuses.burn = 0;
-    p.statuses.overheat = 0;
-    p.statuses.torpor = 0;
     this.cityMinutes += 20;
     this.syncSectorNpcsToSchedule(this.currentSector, false);
-    this.addLog(`Ate Chef Riku's Cryo-Chili Synth-Ramen (-${cost}€$): Full HP, Shield, RAM, 0 Heat & Torpor cleared!`, 'heal');
+    this.addLog(`Ate Chef Riku's Cryo-Chili Synth-Ramen (-${cost}€$): Full HP, Shield & RAM restored!`, 'heal');
     this.emit({ type: 'sound', name: 'heal' });
     return true;
   }
@@ -1552,7 +1650,7 @@ export class Game {
   }
 
   isHostileToPlayer(enemy) {
-    if (!enemy || enemy.hp <= 0 || enemy.isAlly || enemy.faction === 'player') return false;
+    if (!enemy || enemy.hp <= 0 || enemy.isAlly || enemy.subdued || enemy.faction === 'player') return false;
     return areFactionsHostile('player', enemy.faction, this.factions);
   }
 
@@ -1643,33 +1741,25 @@ export class Game {
         if (this.gameOver) return;
       }
 
-      const inWater = sec.tiles[p.y * sec.width + p.x] === TILES.WATER;
-      const coolRate = this.getPlayerHeatCoolRate(p, true);
+      const coolRate = this.getPlayerHeatCoolRate(p);
       if (p.heat > 0) {
-        const prevHeat = p.heat;
         p.heat = Math.max(0, p.heat - coolRate);
-        if (inWater && prevHeat >= 25) {
-          this.emit({ type: 'impactBurst', x: p.x, y: p.y, count: 8, color: '#cbd5e1', speed: 2.2 });
-          if (prevHeat >= p.maxHeat * 0.6) {
-            this.emit({ type: 'floatText', x: p.x, y: p.y, text: 'STEAM COOL!', color: '#38bdf8' });
-          }
-        }
       }
     }
 
     const hs = this.getPlayerHeatState(p);
     const hasCoolantLoop = this.hasCyber('internal_coolant', p);
 
-    // Passive RAM regen (HALTED during Torpor!)
+    // Passive RAM regen (HALTED during Torpor! Scales with INT!)
     if (!hs.inTorpor) {
-      let ramRegen = 2;
+      const intBonusRegen = Math.max(0, Math.floor((this.getPlayerStat('INT', p) - 14) / 4));
+      let ramRegen = 2 + intBonusRegen;
       for (const cyb of this.getInstalledCyberDefs(p)) {
         if (cyb.passive?.ramRegen) ramRegen += cyb.passive.ramRegen;
       }
       for (const tr of this.getPlayerTraits(p)) {
         if (tr.effect?.ramRegen) ramRegen += tr.effect.ramRegen;
       }
-      if (this.hasSkill('net_breach')) ramRegen += 2;
       if (hs.tier === 'warm' || hs.tier === 'critical') ramRegen = Math.max(1, ramRegen - 1);
       p.ram = Math.min(p.maxRam, p.ram + ramRegen);
     }
@@ -1704,7 +1794,8 @@ export class Game {
       this.applyDirectDamage(p, 3, 'monomolecular', 'Bleeding');
     }
     if (p.statuses.burn > 0 && !this.hasCyber('plasma_vent')) {
-      this.applyDirectDamage(p, 4, 'thermal', 'Burning');
+      const burnDmg = this.hasCyber('cryo_dermal') ? 2 : 4;
+      this.applyDirectDamage(p, burnDmg, 'thermal', 'Burning');
     }
 
     // Tile hazard under player
@@ -1724,7 +1815,11 @@ export class Game {
     const p = this.player;
     const prevTier = this.getPlayerHeatState(p).tier;
     const wasOverheated = this.isPlayerOverheated(p);
-    p.heat += amount;
+    let heatMult = 1.0;
+    for (const tr of this.getPlayerTraits(p)) {
+      if (tr.effect?.heatGainMult) heatMult *= tr.effect.heatGainMult;
+    }
+    p.heat += amount * heatMult;
 
     if (p.heat >= p.maxHeat) {
       p.heat = p.maxHeat;
@@ -1741,7 +1836,7 @@ export class Game {
         const rawShock = Math.max(6, Math.round(p.maxHp * 0.08));
         const shockDmg = this.hasCyber('plasma_vent') ? Math.max(3, Math.round(rawShock * 0.5)) : rawShock;
         this.addLog(
-          `OVERHEAT! TORPOR INFLICTED (5t: -55 QN, -45% Speed, -6 DV, No Dash/RAM)! Using Cyberware now has a 25% CHANCE TO BLOW YOUR HEAD UP! (-${shockDmg} thermal shock)`,
+          `OVERHEAT! TORPOR INFLICTED (5t: -55 QN, -45% Speed, No Dash/RAM)! Using Cyberware now has a 25% CHANCE TO BLOW YOUR HEAD UP! (-${shockDmg} thermal shock)`,
           'danger'
         );
         this.emit({ type: 'floatText', x: p.x, y: p.y, text: 'OVERHEAT! TORPOR!', color: '#ff1f44' });
@@ -1761,11 +1856,11 @@ export class Game {
     const nextTier = this.getPlayerHeatState(p).tier;
     if (nextTier !== prevTier) {
       if (nextTier === 'critical') {
-        this.addLog('THERMAL CRITICAL (70%+ Heat)! -25 QN, -3 DV, -2 Acc, burning HP/turn — cool down before OVERHEAT!', 'danger');
+        this.addLog('THERMAL CRITICAL (70%+ Heat)! -25 QN, -20% Speed, burning HP/turn — cool down before OVERHEAT!', 'danger');
         this.emit({ type: 'floatText', x: p.x, y: p.y, text: 'HEAT CRITICAL!', color: '#ff4d2e' });
         this.emit({ type: 'sound', name: 'overheat' });
       } else if (nextTier === 'warm' && prevTier === 'nominal') {
-        this.addLog('Chrome running WARM (40%+ Heat): +1 PV overclock edge, -10 QN, -1 DV.', 'warn');
+        this.addLog('Chrome running WARM (40%+ Heat): +1 PV overclock edge, -10 QN.', 'warn');
       }
     }
   }
@@ -1829,6 +1924,9 @@ export class Game {
     if (target && target !== p) {
       if (target.isNpc) {
         return this.talkToNpc(target);
+      }
+      if (target.missionRole === 'kidnap' && target.subdued) {
+        return this.captureKidnapTarget(target);
       }
       if (target.isAlly || !this.isHostileToPlayer(target)) {
         // Swap positions with friendly/allied drone!
@@ -1927,6 +2025,10 @@ export class Game {
       const autoPicked = [];
       const remaining = [];
       for (const entry of floorItems) {
+        if (entry.item.kind === 'mission_item') {
+          this.collectMissionItem(entry);
+          continue;
+        }
         const shouldGrab =
           mode === 'all' ||
           (mode === 'consumables' && entry.item.kind === 'consumable');
@@ -1965,7 +2067,8 @@ export class Game {
     return true;
   }
 
-  // Qud-style "Rest / Quick-Patch" when out of combat: recovers HP (up to 70%), full Shield/RAM, 0 Heat
+  // Qud-style "Rest / Quick-Patch" when out of combat: recovers HP (up to 75%/50%) & Shield/RAM.
+  // Only dissipates Heat at natural (2/s) + Cyberware rate over the 6 turns passed — NO free instant cooling!
   restHeal() {
     if (this.gameOver) return false;
     if (this.hasVisibleHostiles()) {
@@ -1979,11 +2082,12 @@ export class Game {
     p.hp = targetHp;
     p.shield = p.maxShield;
     p.ram = p.maxRam;
-    p.heat = 0;
     p.statuses.bleed = 0;
     p.statuses.burn = 0;
-    p.statuses.overheat = 0;
-    p.statuses.torpor = 0;
+    const coolPerTurn = this.getPlayerHeatCoolRate(p);
+    p.heat = Math.max(0, p.heat - coolPerTurn * 6);
+    if (p.statuses.overheat > 0) p.statuses.overheat = Math.max(0, p.statuses.overheat - 6);
+    if (p.statuses.torpor > 0) p.statuses.torpor = Math.max(0, p.statuses.torpor - 6);
     for (let i = 0; i < 6; i++) {
       for (const k of Object.keys(p.cooldowns)) {
         if (p.cooldowns[k] > 0) p.cooldowns[k]--;
@@ -1994,12 +2098,12 @@ export class Game {
     this.syncSectorNpcsToSchedule(this.currentSector, false);
     this.addLog(
       this.currentSector.safe
-        ? `RESTED (30 min): Patched +${healed} HP, recharged Shield/RAM, cooled Heat & ticked cooldowns.`
-        : `FIELD PATCH (30 min): Stabilized to ${Math.round(healCap * 100)}% HP (+${healed}), cooled Heat. Use MaxDoc or Ramen for full HP!`,
+        ? `RESTED (6 turns): Patched +${healed} HP, recharged Shield/RAM & dissipated ${Math.round(coolPerTurn * 6)} Heat.`
+        : `FIELD PATCH (6 turns): Stabilized to ${Math.round(healCap * 100)}% HP (+${healed}), dissipated ${Math.round(coolPerTurn * 6)} Heat.`,
       'heal'
     );
     this.emit({ type: 'sound', name: 'heal' });
-    this.emit({ type: 'floatText', x: p.x, y: p.y, text: healed > 0 ? `+${healed} HP` : 'COOLED', color: '#34d399' });
+    this.emit({ type: 'floatText', x: p.x, y: p.y, text: healed > 0 ? `+${healed} HP` : 'PATCHED', color: '#34d399' });
     return true;
   }
 
@@ -2007,7 +2111,21 @@ export class Game {
     if (this.elevatorState) return false;
     const p = this.player;
     const sec = this.currentSector;
-    // First check tile underfoot (Elevator Cab, Stairs, Transit Pad)
+    // First check adjacent subdued Kidnap VIP or Rescue Hostage!
+    const adjVip = (sec.enemies || []).find(
+      (e) => e.hp > 0 && e.missionRole === 'kidnap' && e.subdued && distChebyshev(p.x, p.y, e.x, e.y) <= 1
+    );
+    if (adjVip) {
+      return this.captureKidnapTarget(adjVip);
+    }
+    const adjHostage = (sec.npcs || []).find(
+      (n) => !n.dead && n.missionRole === 'rescue' && distChebyshev(p.x, p.y, n.x, n.y) <= 1
+    );
+    if (adjHostage) {
+      return this.completeRescueMission(adjHostage);
+    }
+
+    // Check tile underfoot (Elevator Cab, Stairs, Transit Pad)
     const under = sec.tiles[p.y * sec.width + p.x];
     if (under === TILES.ELEVATOR_FLOOR) {
       const cab = this.getElevatorAt(p.x, p.y, sec);
@@ -2082,7 +2200,10 @@ export class Game {
     let pickedAny = false;
     let blockedCount = 0;
     for (const entry of here) {
-      if (entry.item.subtype === 'ammo') {
+      if (entry.item.kind === 'mission_item') {
+        this.collectMissionItem(entry);
+        pickedAny = true;
+      } else if (entry.item.subtype === 'ammo') {
         p.ammo += entry.item.amount || 15;
         this.addLog(`Loaded +${entry.item.amount || 15} Energy Cells.`, 'loot');
         const idx = sec.items.indexOf(entry);
@@ -2192,17 +2313,17 @@ export class Game {
     if (p.equipment.mainHand) return p.equipment.mainHand;
     if (this.hasCyber('mantis_blades')) {
       const base = CYBERNETICS.mantis_blades.passive.naturalWeapon;
-      const lvlBonus = Math.floor((p.level - 1) / 3);
+      const lvlBonus = Math.floor((p.level - 1) / 2);
       return { ...base, id: 'mantis_blades', color: CYBERNETICS.mantis_blades.color, pv: base.pv + lvlBonus, pvCap: base.pvCap + lvlBonus };
     }
     if (this.hasCyber('gorilla_arms')) {
       const base = CYBERNETICS.gorilla_arms.passive.naturalWeapon;
-      const lvlBonus = Math.floor((p.level - 1) / 3);
+      const lvlBonus = Math.floor((p.level - 1) / 2);
       return { ...base, id: 'gorilla_arms', color: CYBERNETICS.gorilla_arms.color, pv: base.pv + lvlBonus, pvCap: base.pvCap + lvlBonus };
     }
     if (this.hasCyber('monowire_whip')) {
       const base = CYBERNETICS.monowire_whip.passive.naturalWeapon;
-      const lvlBonus = Math.floor((p.level - 1) / 3);
+      const lvlBonus = Math.floor((p.level - 1) / 2);
       return { ...base, id: 'monowire_whip', color: CYBERNETICS.monowire_whip.color, pv: base.pv + lvlBonus, pvCap: base.pvCap + lvlBonus };
     }
     if (this.hasPistolEquipped(p)) {
@@ -2257,20 +2378,18 @@ export class Game {
     if (isAmbush) p.statuses.cloak = 0;
 
     const hs = this.getPlayerHeatState(p);
-    let cybAcc = 0;
+    let cybPV = 0;
+    let equipCrit = 0;
     for (const cyb of this.getInstalledCyberDefs(p)) {
-      if (cyb.passive?.accBonus) cybAcc += cyb.passive.accBonus;
+      if (cyb.passive?.pvBonus) cybPV += cyb.passive.pvBonus;
     }
-    let bonusPV = (options.bonusPV || 0) + hs.pvBonus;
-    let bonusHit = cybAcc - hs.hitPenalty;
-    let bonusCrit = 0;
-    if (this.hasSkill('blade_mastery')) {
-      bonusHit += 2;
-      bonusPV += 1;
-      bonusCrit += 10;
+    for (const eq of Object.values(p.equipment || {})) {
+      if (eq?.critBonus) equipCrit += eq.critBonus;
     }
-    if (p.statuses.sandevistan > 0) bonusPV += 2;
-    if (p.statuses.berserk > 0) bonusPV += 2;
+    let bonusPV = (options.bonusPV || 0) + hs.pvBonus + cybPV;
+    let bonusCrit = equipCrit;
+    if (p.statuses.sandevistan > 0) bonusPV += 3;
+    if (p.statuses.berserk > 0) bonusPV += 3;
     if (p.statuses.stim > 0) bonusPV += 2;
     if (this.hasCyber('biomonitor') && p.hp <= p.maxHp * 0.5) bonusPV += 3;
     if (isAmbush) {
@@ -2286,7 +2405,6 @@ export class Game {
         defender: target,
         weapon,
         isRanged: false,
-        bonusHit,
         bonusPV,
         bonusCritChance: bonusCrit,
         guaranteedCrit: isAmbush || !!options.guaranteedCrit,
@@ -2294,13 +2412,10 @@ export class Game {
       const hasPistol = this.hasPistolEquipped(p);
       const isPistolSlinger =
         hasPistol &&
-        (weapon.isBreachKick ||
-          p.archetypeId === 'gunslinger' ||
-          this.hasSkill('deadeye') ||
-          this.hasSkill('gun_fu'));
+        (weapon.isBreachKick || p.archetypeId === 'gunslinger');
       const kbSteps = Math.max(
         weapon.knockback || 0,
-        strikeIndex === 0 && isPistolSlinger ? 3 : strikeIndex === 0 && hasPistol && !this.hasSkill('blade_mastery') ? 2 : 0
+        strikeIndex === 0 && isPistolSlinger ? 3 : strikeIndex === 0 && hasPistol ? 2 : 0
       );
 
       const style =
@@ -2358,9 +2473,8 @@ export class Game {
 
     // Offhand & Spider-Rig extra-arm cascading attacks!
     const offhands = options.skipOffhands ? [] : this.getOffhandWeapons();
-    let offChance = 0.35;
-    if (this.hasSkill('dual_wield')) offChance += 0.3;
-    if (this.hasCyber('spider_rig')) offChance += 0.35;
+    let offChance = 0.4;
+    if (this.hasCyber('spider_rig')) offChance += 0.4;
 
     let extraIdx = 1;
     for (const ow of offhands) {
@@ -2446,17 +2560,25 @@ export class Game {
     if (isAmbush) p.statuses.cloak = 0;
 
     const hs = this.getPlayerHeatState(p);
-    let traitRangedAcc = 0;
+    let traitRangedPV = 0;
+    let traitRangedCrit = 0;
     for (const tr of this.getPlayerTraits(p)) {
-      if (tr.effect?.rangedAcc) traitRangedAcc += tr.effect.rangedAcc;
+      if (tr.effect?.rangedPV) traitRangedPV += tr.effect.rangedPV;
+      if (tr.effect?.rangedCrit) traitRangedCrit += tr.effect.rangedCrit;
     }
+    let cybPV = 0;
+    let cybCrit = 0;
     for (const cyb of this.getInstalledCyberDefs(p)) {
-      if (cyb.passive?.accBonus) traitRangedAcc += cyb.passive.accBonus;
+      if (cyb.passive?.pvBonus) cybPV += cyb.passive.pvBonus;
+      if (cyb.passive?.rangedPV) cybPV += cyb.passive.rangedPV;
+      if (cyb.passive?.rangedCritBonus) cybCrit += cyb.passive.rangedCritBonus;
     }
-    let bonusHit = (this.hasSkill('deadeye') ? 2 : 0) + traitRangedAcc - hs.hitPenalty;
-    let bonusPV = (this.hasSkill('deadeye') ? 1 : 0) + (p.statuses.stim > 0 ? 2 : 0) + (isAmbush ? 6 : 0) + hs.pvBonus;
-    let bonusCrit = (this.hasSkill('deadeye') ? 15 : 0) + (this.hasCyber('smart_optics') ? 20 : 0);
-    const ignoreDV = smartCurve ? 0.5 : 0;
+    let equipCrit = 0;
+    for (const eq of Object.values(p.equipment || {})) {
+      if (eq?.critBonus) equipCrit += eq.critBonus;
+    }
+    let bonusPV = traitRangedPV + cybPV + (p.statuses.stim > 0 ? 2 : 0) + (p.statuses.sandevistan > 0 ? 3 : 0) + (isAmbush ? 6 : 0) + hs.pvBonus;
+    let bonusCrit = traitRangedCrit + cybCrit + equipCrit;
 
     if (!sec.safe && !options.freeAction) {
       const wHeat = this.getWeaponHeatCost(w);
@@ -2480,10 +2602,8 @@ export class Game {
         defender: target,
         weapon: w,
         isRanged: true,
-        bonusHit,
         bonusPV,
         bonusCritChance: bonusCrit,
-        ignoreDVFraction: ignoreDV,
         guaranteedCrit: isAmbush,
       });
       this.applyCombatResult(p, target, w, res, prefix, impactDelay);
@@ -2592,8 +2712,7 @@ export class Game {
     }
 
     if (!options.freeAction) {
-      const mult = this.hasSkill('gun_fu') ? 0.75 : 1.0;
-      this.spendPlayerEnergy(Math.round(1000 * mult));
+      this.spendPlayerEnergy(1000);
     }
     return true;
   }
@@ -2644,12 +2763,6 @@ export class Game {
       defender.lastKnownTarget = { x: this.player.x, y: this.player.y };
     }
 
-    if (!res.hit) {
-      this.addLog(`${prefix}${attacker.name} misses ${defender.name} (DV ${res.targetDV}).`, 'miss');
-      this.emit({ type: 'floatText', x: defender.x, y: defender.y, text: 'DODGE', color: '#88aabb' });
-      return;
-    }
-
     if (res.glanced || res.penetrations <= 0) {
       this.addLog(`${prefix}${attacker.name}'s ${weapon.name} glances off ${defender.name}'s armor (PV ${res.totalPV} vs AV ${res.targetAV})!`, 'miss');
       this.emit({ type: 'floatText', x: defender.x, y: defender.y, text: 'GLANCE', color: '#aabbcc' });
@@ -2663,8 +2776,11 @@ export class Game {
     if (isPlayerAtk) {
       const hs = this.getPlayerHeatState(this.player);
       if (hs.damageMult !== 1) finalDmg = Math.max(1, Math.round(finalDmg * hs.damageMult));
+      if ((this.player.statuses?.sandevistan || 0) > 0) {
+        finalDmg = Math.max(1, Math.round(finalDmg * 1.25));
+      }
       if ((this.player.statuses?.berserk || 0) > 0 && weapon?.kind !== 'ranged') {
-        finalDmg = Math.max(1, Math.round(finalDmg * 1.5));
+        finalDmg = Math.max(1, Math.round(finalDmg * 1.6));
       }
     }
     const dirX = defender.x - attacker.x;
@@ -2679,9 +2795,9 @@ export class Game {
     if (this.currentSector !== sectorBefore) return;
     const hpLost = Math.max(0, prevHp - Math.max(0, defender.hp));
 
-    // Berserk Overdrive melee kill lifesteal (10% Max HP)
+    // Berserk Overdrive melee kill lifesteal (15% Max HP)
     if (isPlayerAtk && weapon?.kind !== 'ranged' && defender.hp <= 0 && (this.player.statuses?.berserk || 0) > 0) {
-      const bHeal = Math.max(5, Math.round(this.player.maxHp * 0.1));
+      const bHeal = Math.max(6, Math.round(this.player.maxHp * 0.15));
       this.player.hp = Math.min(this.player.maxHp, this.player.hp + bHeal);
       this.emit({ type: 'floatText', x: this.player.x, y: this.player.y, text: `BERSERK +${bHeal}`, color: '#ef4444' });
     }
@@ -2761,6 +2877,9 @@ export class Game {
           defender.statuses.empStun = Math.max(defender.statuses.empStun || 0, 2);
           this.addLog(`${defender.name} is EMP-STUNNED!`, 'info');
           this.emit({ type: 'floatText', x: defender.x, y: defender.y, text: 'EMP STUN!', color: '#33bbff' });
+          if (defender.missionRole === 'kidnap' && !defender.subdued) {
+            this.subdueKidnapTarget(defender);
+          }
         }
       }
       // Conductive water electric arc!
@@ -2790,6 +2909,14 @@ export class Game {
       }
     }
     let remaining = amount;
+
+    // TOU (Toughness) Damage Resistance for the player (mitigates incoming combat & hazard damage!)
+    if (target === this.player && sourceLabel !== 'Cyberware Thermal Meltdown' && sourceLabel !== 'Cyberware Overheat Shock') {
+      const resPct = this.getPlayerResistance(target);
+      if (resPct > 0) {
+        remaining = Math.max(1, Math.round(remaining * (1 - resPct / 100)));
+      }
+    }
 
     // Electric trait modifiers for player (Faraday Bone-Lacing vs Unshielded Bus defect!)
     if (target === this.player && damageType === 'electric') {
@@ -2823,6 +2950,15 @@ export class Game {
     }
 
     if (remaining > 0) {
+      // Kidnap VIP protection: first time they drop to <= 35% HP (even on a huge crit!), they surrender ALIVE as SUBDUED!
+      if (target !== this.player && !target.isNpc && target.missionRole === 'kidnap' && !target.subdued) {
+        const nextHp = target.hp - remaining;
+        if (nextHp <= Math.ceil((target.maxHp || 40) * 0.35)) {
+          target.hp = Math.max(1, nextHp);
+          this.subdueKidnapTarget(target);
+          return amount;
+        }
+      }
       target.hp -= remaining;
       if (target === this.player && this.hasCyber('reactive_shield')) {
         target.capacitorCharge = Math.min(40, (target.capacitorCharge || 0) + Math.round(remaining * 0.5));
@@ -3194,13 +3330,11 @@ export class Game {
     this.emit({ type: 'sound', name: 'kill' });
     this.emit({ type: 'deathBurst', x: enemy.x, y: enemy.y, color: enemy.color, isRobotic: enemy.isRobotic });
 
-    // Sanguine Nanophages Qud trait: organic kills restore HP & vent Heat!
+    // Sanguine Nanophages Qud trait: organic kills restore HP (no heat venting!)
     if (!enemy.isRobotic && this.hasTrait('vampiric_nanites', p)) {
-      const vampHeal = Math.max(4, Math.round(p.maxHp * 0.08));
+      const vampHeal = Math.max(5, Math.round(p.maxHp * 0.1));
       p.hp = Math.min(p.maxHp, p.hp + vampHeal);
-      const heatVented = Math.min(8, p.heat);
-      if (heatVented > 0) p.heat = Math.max(0, p.heat - heatVented);
-      this.addLog(`Sanguine Nanophages siphon +${vampHeal} HP${heatVented > 0 ? ` & -${Math.round(heatVented)} Heat` : ''}!`, 'heal');
+      this.addLog(`Sanguine Nanophages siphon +${vampHeal} HP!`, 'heal');
       this.emit({ type: 'floatText', x: p.x, y: p.y, text: `+${vampHeal} HP`, color: '#fb7185' });
     }
 
@@ -3213,6 +3347,15 @@ export class Game {
       }
       if (enemy.isBoss) {
         this.addLog(`BOSS LOOT DROPPED by ${enemy.name}!`, 'crit');
+      }
+    }
+
+    if (enemy.missionRole === 'kidnap') {
+      const m = this.contracts?.find((c) => c.id === enemy.missionId);
+      if (m && !m.completed && !m.failed) {
+        m.failed = true;
+        this.addLog(`MISSION FAILED: ${enemy.name} was killed instead of captured alive!`, 'danger');
+        this.emit({ type: 'floatText', x: enemy.x, y: enemy.y, text: 'VIP KILLED — FAILED!', color: '#ff1f44' });
       }
     }
 
@@ -3240,15 +3383,10 @@ export class Game {
       p.level++;
       p.nextXp = Math.round(p.nextXp * 1.62);
       p.statPoints += 2;
-      p.skillPoints += 1;
-      if (p.level % 2 === 0) {
-        p.baseMaxHeat = (p.baseMaxHeat || 100) + 5;
-        this.addLog(`Neural maturity: +5 Base Max Heat!`, 'crit');
-      }
       this.recalcPlayerStats(p, false);
       p.hp = p.maxHp;
       p.shield = p.maxShield;
-      this.addLog(`LEVEL UP! Reached Level ${p.level} (+2 Stat Pts, +1 Skill Pt). Press [P] to upgrade!`, 'crit');
+      this.addLog(`LEVEL UP! Reached Level ${p.level} (+2 Stat Pts). Press [P] to invest in STR, AGI, TOU, or INT!`, 'crit');
       this.emit({ type: 'sound', name: 'levelup' });
       this.emit({ type: 'floatText', x: p.x, y: p.y, text: `LVL ${p.level}!`, color: '#ffd700' });
       this.emit({ type: 'autosave' });
@@ -3302,9 +3440,16 @@ export class Game {
       return false;
     }
 
+    let cyberDmgMult = 1.0;
+    let cdReduction = 0;
+    for (const tr of this.getPlayerTraits(p)) {
+      if (tr.effect?.cyberDmgMult) cyberDmgMult *= tr.effect.cyberDmgMult;
+      if (tr.effect?.cdReduction) cdReduction += tr.effect.cdReduction;
+    }
+
     const commitCost = () => {
-      const cdVal = this.hasTrait('chrome_affinity', p) && ab.cooldown > 1
-        ? Math.max(1, Math.round(ab.cooldown * 0.9))
+      const cdVal = cdReduction > 0 && ab.cooldown > 1
+        ? Math.max(1, Math.round(ab.cooldown * (1 - clamp(cdReduction, 0, 0.4))))
         : ab.cooldown;
       p.cooldowns[abilityId] = cdVal;
       if (ab.ramCost) p.ram = Math.max(0, p.ram - ab.ramCost);
@@ -3376,10 +3521,9 @@ export class Game {
           return false;
         }
         if (checkOverheatRisk()) return true;
-        const intBonus = Math.max(0, statMod(this.getPlayerStat('INT'))) * 4 + (p.level - 1) * 3;
-        const skillMult = this.hasSkill('net_breach') ? 1.3 : 1.0;
+        const intBonus = Math.max(0, statMod(this.getPlayerStat('INT'))) * 5 + (p.level - 1) * 4;
         const techMult = target.isRobotic || target.hasCyberware ? 1.5 : 1.0;
-        const dmg = Math.round((this.rng.rollDice('3d6+8') + intBonus) * skillMult * techMult);
+        const dmg = Math.round((this.rng.rollDice('3d6+10') + intBonus) * cyberDmgMult * techMult);
         this.emit({ type: 'beam', x1: p.x, y1: p.y, x2: target.x, y2: target.y, color: '#39ff14', curved: true });
         this.emit({ type: 'sound', name: 'hack' });
         this.emit({ type: 'floatText', x: target.x, y: target.y, text: `BURN -${dmg}`, color: '#39ff14' });
@@ -3490,14 +3634,12 @@ export class Game {
           shield: 0,
           maxShield: 0,
           baseAV: tpl.av + Math.floor((p.level - 1) / 3),
-          baseDV: tpl.dv,
           weapon: { ...tpl.weapon, pv: tpl.weapon.pv + Math.floor((p.level - 1) / 2) },
           armorShredded: 0,
           energy: 500,
-          stats: { STR: 16, AGI: 18, WIL: 14 },
+          stats: { STR: 16, AGI: 18, TOU: 14, INT: 14 },
           statuses: {},
           getAV() { return Math.max(0, this.baseAV - this.armorShredded); },
-          getDV() { return this.baseDV; },
         };
         sec.enemies.push(drone);
         this.addLog(`Fabricated ${drone.name} at (${spot.x}, ${spot.y})!`, 'crit');
@@ -3635,12 +3777,14 @@ export class Game {
       case 'thermal_purge': {
         if (tx === null || ty === null) return false;
         if (checkOverheatRisk()) return true;
-        const vented = Math.round(p.heat);
-        p.heat = 0;
-        p.statuses.overheat = 0;
-        p.statuses.torpor = 0;
+        const vented = Math.min(50, Math.round(p.heat));
+        p.heat = Math.max(0, p.heat - vented);
+        if (p.heat < p.maxHeat * 0.6) {
+          p.statuses.overheat = 0;
+          p.statuses.torpor = 0;
+        }
         const angle = Math.atan2(ty - p.y, tx - p.x);
-        const bonus = Math.round(vented * 0.45);
+        const bonus = Math.round(vented * 0.5);
         this.addLog(`THERMAL PURGE! Vented ${vented} Heat as a molten plasma cone (+${bonus} dmg)!`, 'crit');
         this.emit({ type: 'sound', name: 'explosion' });
         this.emit({ type: 'shake', amount: 2.8 });
@@ -3676,13 +3820,13 @@ export class Game {
         if (checkOverheatRisk()) return true;
         const heal = Math.round(p.maxHp * 0.35);
         p.hp = Math.min(p.maxHp, p.hp + heal);
-        p.heat = Math.max(0, p.heat - 35);
+        p.heat = Math.max(0, p.heat - 20);
         p.statuses.bleed = 0;
         p.statuses.burn = 0;
-        if (p.statuses.overheat > 0) p.statuses.overheat = Math.max(0, p.statuses.overheat - 3);
-        if (p.statuses.torpor > 0) p.statuses.torpor = Math.max(0, p.statuses.torpor - 3);
+        if (p.statuses.overheat > 0) p.statuses.overheat = Math.max(0, p.statuses.overheat - 2);
+        if (p.statuses.torpor > 0) p.statuses.torpor = Math.max(0, p.statuses.torpor - 2);
         p.armorShredded = 0;
-        this.addLog(`NANITE SURGE: Restored +${heal} HP, purged statuses, cooled 35 Heat.`, 'heal');
+        this.addLog(`NANITE SURGE: Restored +${heal} HP, purged statuses, vented 20 Heat.`, 'heal');
         this.emit({ type: 'floatText', x: p.x, y: p.y, text: `+${heal} HP`, color: '#44ffaa' });
         this.emit({ type: 'sound', name: 'heal' });
         commitCost();
@@ -3722,8 +3866,7 @@ export class Game {
         }
         if (checkOverheatRisk()) return true;
         const intelMod = Math.max(0, statMod(this.getPlayerStat('INT')));
-        const hackMult = this.hasSkill('net_breach') ? 1.3 : 1.0;
-        const dmg = Math.round((14 + intelMod * 3 + p.level * 3 + this.rng.int(1, 8)) * hackMult);
+        const dmg = Math.round((16 + intelMod * 4 + p.level * 4 + this.rng.int(1, 8)) * cyberDmgMult);
         target.statuses = target.statuses || {};
         target.statuses.burn = Math.max(target.statuses.burn || 0, 5);
         for (let oy = -1; oy <= 1; oy++) {
@@ -3760,15 +3903,14 @@ export class Game {
         }
         if (checkOverheatRisk()) return true;
         const intelMod = Math.max(0, statMod(this.getPlayerStat('INT')));
-        const hackMult = this.hasSkill('net_breach') ? 1.3 : 1.0;
-        const dmg = Math.round((12 + intelMod * 3 + p.level * 3 + this.rng.int(1, 6)) * hackMult);
+        const dmg = Math.round((15 + intelMod * 4 + p.level * 3 + this.rng.int(1, 6)) * cyberDmgMult);
         target.statuses = target.statuses || {};
         target.statuses.blind = Math.max(target.statuses.blind || 0, 5);
         this.emit({ type: 'beam', x1: p.x, y1: p.y, x2: target.x, y2: target.y, color: '#38bdf8', curved: true });
         this.emit({ type: 'floatText', x: target.x, y: target.y, text: `SCRAMBLED -${dmg}`, color: '#38bdf8' });
         this.emit({ type: 'impactBurst', x: target.x, y: target.y, count: 12, color: '#38bdf8', speed: 3.0 });
         this.emit({ type: 'sound', name: 'emp' });
-        this.addLog(`OPTIC-ARC SCRAMBLE electrocutes ${target.name} for ${dmg} Electric dmg & scrambles optics (-6 Acc, 5t)!`, 'crit');
+        this.addLog(`OPTIC-ARC SCRAMBLE electrocutes ${target.name} for ${dmg} Electric dmg & scrambles optics (-3 PV, -30% dmg, 5t)!`, 'crit');
         this.applyDirectDamage(target, dmg, 'electric', 'Optic-Arc Scramble', true);
         if (sec.tiles[target.y * sec.width + target.x] === TILES.WATER) {
           this.conductWaterShock(target.x, target.y, Math.round(dmg * 0.7), target, true);
@@ -3789,8 +3931,7 @@ export class Game {
         }
         if (checkOverheatRisk()) return true;
         const intelMod = Math.max(0, statMod(this.getPlayerStat('INT')));
-        const hackMult = this.hasSkill('net_breach') ? 1.3 : 1.0;
-        const baseDmg = Math.round((24 + intelMod * 4 + p.level * 4 + this.rng.int(2, 10)) * hackMult);
+        const baseDmg = Math.round((26 + intelMod * 5 + p.level * 4 + this.rng.int(2, 10)) * cyberDmgMult);
 
         commitCost();
         if (this.gameOver) return true;
@@ -3841,9 +3982,9 @@ export class Game {
           if (!nextVictim) break;
 
           jumps++;
-          this.addLog(`BLACKWALL CASCADE JUMPS (#${jumps}) → +18 feedback Heat slams into YOUR chrome!`, 'warn');
-          this.emit({ type: 'floatText', x: p.x, y: p.y, text: `CASCADE +18H!`, color: '#ff4d2e' });
-          this.addPlayerHeat(18);
+          this.addLog(`BLACKWALL CASCADE JUMPS (#${jumps}) → +22 feedback Heat slams into YOUR chrome!`, 'warn');
+          this.emit({ type: 'floatText', x: p.x, y: p.y, text: `CASCADE +22H!`, color: '#ff4d2e' });
+          this.addPlayerHeat(22);
           if (this.gameOver) return true;
 
           if (this.isPlayerOverheated(p)) {
@@ -3882,7 +4023,7 @@ export class Game {
         target.statuses.marked = Math.max(target.statuses.marked || 0, 6);
         this.emit({ type: 'floatText', x: target.x, y: target.y, text: 'WEAKPOINT MARKED!', color: '#f59e0b' });
         this.emit({ type: 'sound', name: 'scan' });
-        this.addLog(`PREDATOR OPTICS locked onto ${target.name} (+4 PV & +35% Crit for 6t)!`, 'crit');
+        this.addLog(`PREDATOR OPTICS locked onto ${target.name} (+5 PV & +40% Crit for 6t)!`, 'crit');
         commitCost();
         return true;
       }
@@ -3890,7 +4031,7 @@ export class Game {
       case 'berserk_overdrive': {
         if (checkOverheatRisk()) return true;
         p.statuses.berserk = 6;
-        this.addLog('BERSERK OVERDRIVE ENGAGED! +50% Melee Dmg, +4 AV, +2 PV & 10% kill lifesteal (6s, +16 Heat/s)!', 'crit');
+        this.addLog('BERSERK OVERDRIVE ENGAGED! +60% Melee Dmg, +5 AV, +3 PV & 15% kill lifesteal (6s, +16 Heat/s)!', 'crit');
         this.emit({ type: 'shockwave', x: p.x, y: p.y, radius: 2, color: '#ef4444' });
         this.emit({ type: 'sound', name: 'sandevistan' });
         commitCost();
@@ -3910,7 +4051,7 @@ export class Game {
       case 'seismic_stomp': {
         if (checkOverheatRisk()) return true;
         const strMod = Math.max(0, statMod(this.getPlayerStat('STR')));
-        const dmg = this.rng.rollDice('2d6+6') + strMod * 2;
+        const dmg = Math.round((this.rng.rollDice('2d8+8') + strMod * 3) * cyberDmgMult);
         this.addLog(`SEISMIC STOMP shakes the deck (${dmg} kinetic dmg + knockback)!`, 'crit');
         this.emit({ type: 'shockwave', x: p.x, y: p.y, radius: 2.5, color: '#cbd5e1' });
         this.emit({ type: 'shake', amount: 3.5 });
@@ -3938,7 +4079,7 @@ export class Game {
         }
         if (checkOverheatRisk()) return true;
         const strMod = Math.max(0, statMod(this.getPlayerStat('STR')));
-        const dmg = this.rng.rollDice('2d8+6') + strMod * 2;
+        const dmg = Math.round((this.rng.rollDice('2d8+8') + strMod * 3) * cyberDmgMult);
         this.emit({ type: 'floatText', x: target.x, y: target.y, text: `UPPERCUT -${dmg}!`, color: '#fb923c' });
         this.emit({ type: 'shake', amount: 3.2 });
         this.emit({ type: 'sound', name: 'melee_heavy' });
@@ -3956,7 +4097,7 @@ export class Game {
         if (checkOverheatRisk()) return true;
         const angle = Math.atan2(ty - p.y, tx - p.x);
         const agiMod = Math.max(0, statMod(this.getPlayerStat('AGI')));
-        const dmg = this.rng.rollDice('2d6+5') + agiMod * 2;
+        const dmg = Math.round((this.rng.rollDice('2d7+7') + agiMod * 2) * cyberDmgMult);
         this.addLog(`THERMAL GARROTE sweeps a 3-tile fiery monowire arc!`, 'crit');
         this.emit({ type: 'sound', name: 'slash' });
         this.emit({ type: 'shockwave', x: p.x, y: p.y, radius: 2.8, color: '#f43f5e' });
@@ -4042,6 +4183,9 @@ export class Game {
           actor.statuses = actor.statuses || {};
           actor.statuses.empStun = Math.max(actor.statuses.empStun || 0, 3);
           actor.armorShredded = Math.min(8, (actor.armorShredded || 0) + 1);
+          if (actor.missionRole === 'kidnap' && !actor.subdued) {
+            this.subdueKidnapTarget(actor);
+          }
           const dmg = this.rng.rollDice(dice);
           this.emit({ type: 'floatText', x, y, text: `FLASHED 3t!`, color: '#f8fafc' });
           this.applyDirectDamage(actor, dmg, 'kinetic', 'Flashbang', fromPlayer);
@@ -4091,6 +4235,9 @@ export class Game {
               this.emit({ type: 'floatText', x, y, text: 'FARADAY BLOCK!', color: '#38bdf8' });
             } else {
               actor.statuses.empStun = Math.max(actor.statuses.empStun || 0, 4);
+              if (actor.missionRole === 'kidnap' && !actor.subdued) {
+                this.subdueKidnapTarget(actor);
+              }
             }
           }
           if (dmgType === 'acid') {
@@ -4115,9 +4262,8 @@ export class Game {
         if (sec.tiles[idx] === TILES.FIRE) sec.tiles[idx] = TILES.WATER;
         const actor = this.getActorAt(x, y, sec);
         if (actor === this.player) {
-          this.player.heat = 0;
           this.player.statuses.burn = 0;
-          this.addLog('Cryo mist instantly cools your cybernetics to 0 Heat!', 'heal');
+          this.addLog('Cryo mist extinguishes flames on your frame!', 'info');
         } else if (actor) {
           actor.statuses.empStun = Math.max(actor.statuses.empStun || 0, 2);
           this.applyDirectDamage(actor, this.rng.rollDice('2d6+3'), 'electric', 'Cryo Blast', fromPlayer);
@@ -4334,16 +4480,6 @@ export class Game {
     this.addLog(`TERMINAL BREACHED! Disabled ${lasersDisabled} laser gates & fried ${turretsFried} turrets!${lootNote}`, 'crit');
     this.emit({ type: 'sound', name: 'hack' });
     this.emit({ type: 'floatText', x, y, text: 'BREACHED!', color: '#39ff14' });
-
-    for (const c of this.contracts) {
-      if (!c.completed && c.type === 'hack_terminal') {
-        c.progress++;
-        if (c.progress >= c.required) {
-          c.completed = true;
-          this.addLog(`CONTRACT COMPLETE: "${c.title}"! Claim reward in Contracts [J].`, 'crit');
-        }
-      }
-    }
 
     this.spendPlayerEnergy(600);
     return true;
@@ -4908,13 +5044,12 @@ export class Game {
         return true;
       }
       case 'coolant': {
-        p.heat = Math.max(0, p.heat - 75);
-        p.statuses.overheat = 0;
-        p.statuses.torpor = 0;
-        p.ram = Math.min(p.maxRam, p.ram + 8);
-        this.addLog(`Used ${item.name}: -75 Heat, cleared Overheat & Torpor, +8 RAM!`, 'heal');
-        this.emit({ type: 'floatText', x: p.x, y: p.y, text: 'CRYO FLUSH!', color: '#38bdf8' });
-        this.emit({ type: 'impactBurst', x: p.x, y: p.y, count: 14, color: '#38bdf8', speed: 3.0 });
+        p.ram = Math.min(p.maxRam, p.ram + 12);
+        p.statuses.empStun = 0;
+        p.statuses.blind = 0;
+        this.addLog(`Used ${item.name}: +12 RAM & cleared EMP/Optic Scramble! (Heat only cools via Cyberware or 2/s natural dissipation)`, 'heal');
+        this.emit({ type: 'floatText', x: p.x, y: p.y, text: '+12 RAM', color: '#38bdf8' });
+        this.emit({ type: 'impactBurst', x: p.x, y: p.y, count: 10, color: '#38bdf8', speed: 2.5 });
         this.emit({ type: 'sound', name: 'heal' });
         consumeOne();
         this.spendPlayerEnergy(400);
@@ -4950,10 +5085,8 @@ export class Game {
         return true;
       }
       case 'license': {
-        p.baseMaxHeat = (p.baseMaxHeat || 100) + 10;
-        p.baseHeatCool = (p.baseHeatCool ?? 2) + 1;
-        this.recalcPlayerStats(p, false);
-        this.addLog(`THERMAL SINK MICROCHIP INSTALLED! +10 Max Heat & +1 Heat/s cooling!`, 'crit');
+        p.statPoints = (p.statPoints || 0) + 1;
+        this.addLog(`NEURAL UPGRADE SHARD INSTALLED! +1 Stat Point — press [P] to upgrade STR, AGI, TOU, or INT!`, 'crit');
         this.emit({ type: 'sound', name: 'levelup' });
         consumeOne();
         return true;
@@ -5092,7 +5225,7 @@ export class Game {
       (modDef.target === 'weapon' && (targetItem.kind === 'melee' || targetItem.kind === 'ranged')) ||
       modDef.target === targetItem.kind;
     if (!validTarget) return false;
-    const maxSlots = (targetItem.maxMods || 1) + (this.hasSkill('gunsmith_master') ? 1 : 0);
+    const maxSlots = targetItem.maxMods || 1;
     if ((targetItem.mods?.length || 0) >= maxSlots) return false;
     if (targetItem.mods?.includes(modDef.id)) return false;
     return true;
@@ -5120,7 +5253,7 @@ export class Game {
       this.addLog(`${modDef.name} cannot be attached to ${target.name}.`, 'warn');
       return false;
     }
-    const maxSlots = (target.maxMods || 1) + (this.hasSkill('gunsmith_master') ? 1 : 0);
+    const maxSlots = target.maxMods || 1;
     if ((target.mods?.length || 0) >= maxSlots) {
       this.addLog(`${target.name} has no free Mod Sockets (${maxSlots} max).`, 'warn');
       return false;
@@ -5268,19 +5401,16 @@ export class Game {
   }
 
   getBuyPrice(item) {
-    const egoDiscount = clamp(statMod(this.getPlayerStat('EGO')) * 0.04, -0.15, 0.25);
     const traitAdj = (this.hasTrait('street_hustler') ? -0.15 : 0) + (this.hasTrait('corp_bounty') ? 0.2 : 0);
-    return Math.max(10, Math.round((item.value || 40) * Math.max(0.5, 1 - egoDiscount + traitAdj)));
+    return Math.max(10, Math.round((item.value || 40) * Math.max(0.5, 1 + traitAdj)));
   }
 
   getSellPrice(item) {
-    const gunsmithBonus = this.hasSkill('gunsmith_master') ? 0.15 : 0;
     const traitAdj = (this.hasTrait('street_hustler') ? 0.15 : 0) + (this.hasTrait('corp_bounty') ? -0.15 : 0);
-    const egoBonus = clamp(statMod(this.getPlayerStat('EGO')) * 0.03, -0.08, 0.18);
     if (item?.kind === 'valuable') {
-      return Math.max(12, Math.round((item.value || 50) * Math.max(0.35, 0.65 + egoBonus + gunsmithBonus + traitAdj)));
+      return Math.max(12, Math.round((item.value || 50) * Math.max(0.35, 0.65 + traitAdj)));
     }
-    return Math.max(4, Math.round((item.value || 30) * Math.max(0.15, 0.28 + egoBonus * 0.5 + gunsmithBonus + traitAdj)));
+    return Math.max(4, Math.round((item.value || 30) * Math.max(0.15, 0.28 + traitAdj)));
   }
 
   sellAllValuables() {
@@ -5335,43 +5465,368 @@ export class Game {
     return true;
   }
 
-  updateContractsOnKill(enemy, biomeId) {
-    for (const c of this.contracts) {
-      if (c.completed) continue;
-      if (c.type === 'kill_biome' && c.targetBiome === biomeId) {
-        c.progress++;
-      } else if (c.type === 'kill_enemy' && c.targetEnemyId === enemy.templateId) {
-        c.progress++;
+  // === STRUCTURED FIXER MISSIONS (RESCUE, STEAL, KILL, KIDNAP) ===
+
+  findMissionSpawnTile(sec, minDist = 14) {
+    if (!sec) return null;
+    const sp = sec.spawn || { x: 6, y: 18 };
+    let candidates = [];
+    let fallback = null;
+    let bestFallbackDist = -1;
+
+    for (let y = 2; y < sec.height - 2; y++) {
+      for (let x = 2; x < sec.width - 2; x++) {
+        const t = sec.tiles[y * sec.width + x];
+        if (t !== TILES.FLOOR && t !== TILES.BUILDING_FLOOR) continue;
+        if (this.getActorAt(x, y, sec)) continue;
+        const d = distEuclid(sp.x, sp.y, x, y);
+        if (d > bestFallbackDist) {
+          bestFallbackDist = d;
+          fallback = { x, y };
+        }
+        if (d >= minDist) {
+          candidates.push({ x, y });
+        }
       }
-      if (c.progress >= c.required) {
-        c.completed = true;
-        this.addLog(`CONTRACT COMPLETE: "${c.title}"! Claim reward in Contracts [J].`, 'crit');
+    }
+    if (candidates.length > 0) return this.rng.pick(candidates);
+    return fallback;
+  }
+
+  ensureSectorMissionTargets(sec = this.currentSector) {
+    if (!sec || !Array.isArray(this.contracts)) return;
+    const biome = BIOMES[sec.biomeId] || BIOMES.slums;
+
+    for (const m of this.contracts) {
+      if (m.completed || m.failed || m.claimed) continue;
+      if (!m.location) continue;
+      if (m.location.wx !== sec.wx || m.location.wy !== sec.wy || m.location.depth !== sec.depth) continue;
+
+      if (m.missionType === 'rescue') {
+        const already = (sec.npcs || []).some((n) => !n.dead && n.missionId === m.id);
+        if (already) continue;
+        const pos = this.findMissionSpawnTile(sec, 14);
+        if (!pos) continue;
+        sec.npcs = sec.npcs || [];
+        sec.npcs.push({
+          uid: `m_rescue_${m.id}`,
+          npcId: `mission_rescue_${m.id}`,
+          isNpc: true,
+          isMissionTarget: true,
+          missionId: m.id,
+          missionRole: 'rescue',
+          nonCombatant: true,
+          name: m.targetName,
+          title: 'Captive — Press [E] to Extract',
+          role: 'hostage',
+          faction: 'free_runners',
+          sprite: 'npc_citizen',
+          color: '#34d399',
+          x: pos.x,
+          y: pos.y,
+          fx: pos.x + 0.5,
+          fy: pos.y + 0.5,
+          targetX: pos.x,
+          targetY: pos.y,
+          activity: 'Held Captive — Needs Extraction!',
+          openForBusiness: true,
+          speechText: 'Over here! Cut my restraints [E]!',
+          speechTimer: 5.0,
+          hp: 80,
+          maxHp: 80,
+          baseAV: 3,
+          energy: 0,
+          quickness: 80,
+          desc: `MISSION TARGET (RESCUE): ${m.targetName}. Step adjacent and press [E] to extract.`,
+        });
+        // Add a local guard near the hostage
+        const guardSpot = this.findAdjacentFreeTile(pos.x, pos.y, pos.x - 1, pos.y);
+        if (guardSpot && biome.enemies?.length) {
+          const g = instantiateEnemy(this.rng.pick(biome.enemies), guardSpot.x, guardSpot.y, sec.depth, this.rng);
+          sec.enemies.push(g);
+        }
+        m.spawned = true;
+        this.addLog(`MISSION SIGNAL DETECTED: Captive ${m.targetName} is held on this floor! Follow the green beacon and press [E] to rescue.`, 'crit');
+      } else if (m.missionType === 'steal') {
+        const alreadyOnFloor = (sec.items || []).some((it) => it.item?.missionId === m.id);
+        const alreadyInInv = (this.player?.inventory || []).some((it) => it.missionId === m.id);
+        if (alreadyOnFloor || alreadyInInv) continue;
+        const pos = this.findMissionSpawnTile(sec, 14);
+        if (!pos) continue;
+        sec.items = sec.items || [];
+        sec.items.push({
+          x: pos.x,
+          y: pos.y,
+          item: {
+            uid: `m_steal_${m.id}`,
+            id: 'mission_item',
+            kind: 'mission_item',
+            missionId: m.id,
+            name: m.targetName,
+            rarity: 'epic',
+            color: '#fbbf24',
+            value: 0,
+            glyph: '◈',
+            gridW: 2,
+            gridH: 1,
+            desc: `MISSION TARGET (STEAL): ${m.targetName}. Grab this asset to complete "${m.title}".`,
+          },
+        });
+        const guardSpot = this.findAdjacentFreeTile(pos.x, pos.y, pos.x - 1, pos.y);
+        if (guardSpot && biome.enemies?.length) {
+          sec.enemies.push(instantiateEnemy(this.rng.pick(biome.enemies), guardSpot.x, guardSpot.y, sec.depth, this.rng));
+        }
+        m.spawned = true;
+        this.addLog(`MISSION ASSET LOCATED: ${m.targetName} detected on this floor! Follow the gold beacon to steal it.`, 'crit');
+      } else if (m.missionType === 'kill') {
+        const already = (sec.enemies || []).find((e) => e.hp > 0 && e.missionId === m.id);
+        if (already) continue;
+        // If this mission targets an existing floor boss, tag it rather than spawning a duplicate!
+        const existingBoss = m.isBossTarget
+          ? (sec.enemies || []).find((e) => e.hp > 0 && e.templateId === m.targetTemplateId)
+          : null;
+        if (existingBoss) {
+          existingBoss.isMissionTarget = true;
+          existingBoss.missionId = m.id;
+          existingBoss.missionRole = 'kill';
+          m.spawned = true;
+          this.addLog(`MISSION TARGET LOCKED: ${existingBoss.name} is on this floor! Eliminate the target.`, 'crit');
+          continue;
+        }
+        const pos = this.findMissionSpawnTile(sec, 14);
+        if (!pos) continue;
+        const tplId = m.targetTemplateId || this.rng.pick(biome.enemies || ['scav_breacher']);
+        const target = instantiateEnemy(tplId, pos.x, pos.y, sec.depth, this.rng);
+        target.name = m.targetName;
+        target.isMissionTarget = true;
+        target.missionId = m.id;
+        target.missionRole = 'kill';
+        target.maxHp = Math.round(target.maxHp * 1.25);
+        target.hp = target.maxHp;
+        target.color = '#ff3b5c';
+        target.desc = `MISSION TARGET (KILL): ${m.targetName}. Eliminate to claim ${m.rewardEddies}€$.`;
+        sec.enemies.push(target);
+        m.spawned = true;
+        this.addLog(`MISSION TARGET LOCKED: ${target.name} spotted on this floor! Follow the crimson beacon and eliminate them.`, 'crit');
+      } else if (m.missionType === 'kidnap') {
+        const already = (sec.enemies || []).find((e) => e.hp > 0 && e.missionId === m.id);
+        if (already) continue;
+        const pos = this.findMissionSpawnTile(sec, 14);
+        if (!pos) continue;
+        const tplId = m.targetTemplateId || this.rng.pick(biome.enemies || ['scav_gunner']);
+        const vip = instantiateEnemy(tplId, pos.x, pos.y, sec.depth, this.rng);
+        vip.name = m.targetName;
+        vip.isMissionTarget = true;
+        vip.missionId = m.id;
+        vip.missionRole = 'kidnap';
+        vip.subdued = false;
+        vip.maxHp = Math.round(vip.maxHp * 1.15);
+        vip.hp = vip.maxHp;
+        vip.color = '#c084fc';
+        vip.desc = `MISSION TARGET (KIDNAP): ${m.targetName}. Weaken to ≤35% HP or EMP-Stun to subdue, then press [E] adjacent to bag ALIVE!`;
+        sec.enemies.push(vip);
+        const guardSpot = this.findAdjacentFreeTile(pos.x, pos.y, pos.x - 1, pos.y);
+        if (guardSpot && biome.enemies?.length) {
+          sec.enemies.push(instantiateEnemy(this.rng.pick(biome.enemies), guardSpot.x, guardSpot.y, sec.depth, this.rng));
+        }
+        m.spawned = true;
+        this.addLog(`VIP LOCATED: ${vip.name} is on this floor! Subdue them (≤35% HP or EMP) then press [E] to bag ALIVE!`, 'crit');
+      }
+    }
+  }
+
+  completeRescueMission(npc) {
+    if (!npc || npc.dead) return false;
+    const sec = this.currentSector;
+    const m = this.contracts.find((c) => c.id === npc.missionId);
+    npc.dead = true;
+    if (sec?.npcs) {
+      sec.npcs = sec.npcs.filter((n) => n !== npc && n.uid !== npc.uid);
+    }
+    this.emit({ type: 'shockwave', x: npc.x, y: npc.y, radius: 2.2, color: '#34d399' });
+    this.emit({ type: 'floatText', x: npc.x, y: npc.y, text: 'RESCUED!', color: '#34d399' });
+    this.emit({ type: 'sound', name: 'levelup' });
+    if (m && !m.completed && !m.failed) {
+      m.completed = true;
+      this.addLog(`RESCUE COMPLETE! Extracted ${npc.name} via Evac Beacon! Claim ${m.rewardEddies}€$ in Missions [J].`, 'crit');
+    } else {
+      this.addLog(`Extracted ${npc.name} via Evac Beacon!`, 'heal');
+    }
+    this.emit({ type: 'autosave' });
+    return true;
+  }
+
+  collectMissionItem(entry) {
+    if (!entry || !entry.item) return false;
+    const sec = this.currentSector;
+    const idx = sec?.items?.indexOf(entry);
+    if (idx !== -1 && idx !== undefined) sec.items.splice(idx, 1);
+    const item = entry.item;
+    // Try packing into inventory, or secure straight to fixer drop-satchel if storage is full
+    this.addItemToInventory(this.player, item, null, true);
+    const m = this.contracts.find((c) => c.id === item.missionId);
+    this.emit({ type: 'shockwave', x: this.player.x, y: this.player.y, radius: 1.8, color: '#fbbf24' });
+    this.emit({ type: 'floatText', x: this.player.x, y: this.player.y, text: 'STOLEN!', color: '#fbbf24' });
+    this.emit({ type: 'sound', name: 'levelup' });
+    if (m && !m.completed && !m.failed) {
+      m.completed = true;
+      this.addLog(`HEIST COMPLETE! Stole ${item.name}! Claim ${m.rewardEddies}€$ in Missions [J].`, 'crit');
+    } else {
+      this.addLog(`Secured ${item.name}!`, 'loot');
+    }
+    this.emit({ type: 'autosave' });
+    return true;
+  }
+
+  subdueKidnapTarget(enemy) {
+    if (!enemy || enemy.subdued) return false;
+    enemy.subdued = true;
+    enemy.alerted = false;
+    enemy.lastKnownTarget = null;
+    enemy.statuses = enemy.statuses || {};
+    enemy.statuses.bleed = 0;
+    enemy.statuses.burn = 0;
+    enemy.statuses.empStun = 0;
+    enemy.color = '#34d399';
+    this.emit({ type: 'shockwave', x: enemy.x, y: enemy.y, radius: 1.6, color: '#c084fc' });
+    this.emit({ type: 'floatText', x: enemy.x, y: enemy.y, text: 'SUBDUED! [E] BAG', color: '#c084fc' });
+    this.emit({ type: 'sound', name: 'emp' });
+    this.addLog(`${enemy.name} IS SUBDUED! Step close and press [E] to bag & extract ALIVE (do NOT kill them!).`, 'crit');
+    return true;
+  }
+
+  captureKidnapTarget(enemy) {
+    if (!enemy || enemy.hp <= 0 || !enemy.subdued) return false;
+    const sec = this.currentSector;
+    const m = this.contracts.find((c) => c.id === enemy.missionId);
+    enemy.hp = 0;
+    if (sec?.enemies) {
+      sec.enemies = sec.enemies.filter((e) => e !== enemy && e.uid !== enemy.uid);
+    }
+    this.emit({ type: 'shockwave', x: enemy.x, y: enemy.y, radius: 2.2, color: '#c084fc' });
+    this.emit({ type: 'floatText', x: enemy.x, y: enemy.y, text: 'VIP BAGGED!', color: '#c084fc' });
+    this.emit({ type: 'sound', name: 'levelup' });
+    if (m && !m.completed && !m.failed) {
+      m.completed = true;
+      this.addLog(`KIDNAP COMPLETE! Bagged & extracted ${enemy.name} alive! Claim ${m.rewardEddies}€$ in Missions [J].`, 'crit');
+    } else {
+      this.addLog(`Extracted ${enemy.name} via Fixer tether!`, 'crit');
+    }
+    this.emit({ type: 'autosave' });
+    return true;
+  }
+
+  getTrackedMission() {
+    if (!Array.isArray(this.contracts)) return null;
+    const active = this.contracts.filter((c) => !c.claimed && !c.failed);
+    if (active.length === 0) return null;
+    return active.find((c) => c.tracked) || active[0];
+  }
+
+  setTrackedMission(missionId) {
+    if (!Array.isArray(this.contracts)) return false;
+    let found = false;
+    for (const c of this.contracts) {
+      c.tracked = c.id === missionId;
+      if (c.tracked) found = true;
+    }
+    return found;
+  }
+
+  getActiveMissionsForDistrict(wx, wy) {
+    return (this.contracts || []).filter(
+      (c) => !c.completed && !c.failed && !c.claimed && c.location?.wx === wx && c.location?.wy === wy
+    );
+  }
+
+  getActiveMissionsForFloor(wx, wy, depth) {
+    return (this.contracts || []).filter(
+      (c) =>
+        !c.completed &&
+        !c.failed &&
+        !c.claimed &&
+        c.location?.wx === wx &&
+        c.location?.wy === wy &&
+        c.location?.depth === depth
+    );
+  }
+
+  getMissionTargetPosInSector(mission, sec = this.currentSector) {
+    if (!mission || !sec || mission.completed || mission.failed || mission.claimed) return null;
+    if (mission.location?.wx !== sec.wx || mission.location?.wy !== sec.wy || mission.location?.depth !== sec.depth) {
+      return null;
+    }
+    const meta = MISSION_TYPE_META[mission.missionType] || MISSION_TYPE_META.kill;
+    if (mission.missionType === 'rescue') {
+      const npc = (sec.npcs || []).find((n) => !n.dead && n.missionId === mission.id);
+      if (npc) return { x: npc.x, y: npc.y, fx: npc.fx ?? npc.x + 0.5, fy: npc.fy ?? npc.y + 0.5, label: 'RESCUE [E]', color: meta.color, type: 'rescue' };
+    } else if (mission.missionType === 'steal') {
+      const entry = (sec.items || []).find((it) => it.item?.missionId === mission.id);
+      if (entry) return { x: entry.x, y: entry.y, fx: entry.x + 0.5, fy: entry.y + 0.5, label: 'STEAL [G]', color: meta.color, type: 'steal' };
+    } else if (mission.missionType === 'kill') {
+      const en = (sec.enemies || []).find((e) => e.hp > 0 && (e.missionId === mission.id || (mission.isBossTarget && e.templateId === mission.targetTemplateId)));
+      if (en) return { x: en.x, y: en.y, fx: en.fx ?? en.x + 0.5, fy: en.fy ?? en.y + 0.5, label: 'KILL TARGET', color: meta.color, type: 'kill' };
+    } else if (mission.missionType === 'kidnap') {
+      const vip = (sec.enemies || []).find((e) => e.hp > 0 && e.missionId === mission.id);
+      if (vip) {
+        return {
+          x: vip.x,
+          y: vip.y,
+          fx: vip.fx ?? vip.x + 0.5,
+          fy: vip.fy ?? vip.y + 0.5,
+          label: vip.subdued ? 'CAPTURE [E]' : 'SUBDUE VIP',
+          color: vip.subdued ? '#34d399' : meta.color,
+          type: 'kidnap',
+          subdued: !!vip.subdued,
+        };
+      }
+    }
+    return null;
+  }
+
+  abandonMission(contractId) {
+    const idx = this.contracts.findIndex((c) => c.id === contractId);
+    if (idx === -1) return false;
+    const m = this.contracts[idx];
+    if (m.claimed) return false;
+    this.contracts.splice(idx, 1);
+    this.addLog(`Removed mission "${m.title}" from board.`, 'info');
+    return true;
+  }
+
+  updateContractsOnKill(enemy) {
+    for (const c of this.contracts) {
+      if (c.completed || c.failed || c.claimed) continue;
+      if (c.missionType === 'kill') {
+        const matchesId = enemy.missionId && enemy.missionId === c.id;
+        const matchesBoss = c.isBossTarget && c.targetTemplateId && c.targetTemplateId === enemy.templateId;
+        if (matchesId || matchesBoss) {
+          c.completed = true;
+          this.addLog(`MISSION COMPLETE: "${c.title}"! Claim ${c.rewardEddies}€$ in Missions [J].`, 'crit');
+        }
       }
     }
   }
 
   claimContract(contractId) {
     const c = this.contracts.find((ct) => ct.id === contractId);
-    if (!c || !c.completed || c.claimed) return false;
+    if (!c || !c.completed || c.failed || c.claimed) return false;
     c.claimed = true;
+    c.tracked = false;
     const p = this.player;
+    // Hand over any mission steal asset held in inventory
+    p.inventory = (p.inventory || []).filter((it) => it.missionId !== c.id);
     p.eddies += c.rewardEddies || 0;
     if (c.rewardXp) this.gainXP(c.rewardXp);
-    if (c.rewardLicense) {
-      p.baseMaxHeat = (p.baseMaxHeat || 100) + 10;
-      p.baseHeatCool = (p.baseHeatCool ?? 2) + 1;
-      this.recalcPlayerStats(p, false);
-      this.addLog('Contract Bonus: +10 Max Heat & +1 Heat/s cooling!', 'crit');
-    }
     if (c.rewardCybernetic) {
       const cyb = this.rng.pick(CYBERNETIC_LIST);
       this.addItemToInventory(p, createCyberneticItem(cyb.id));
-      this.addLog(`Contract Bonus Chrome: ${cyb.name}!`, 'loot');
+      this.addLog(`Mission Bonus Chrome: ${cyb.name}!`, 'loot');
     }
     if (c.rewardMod) {
       const mod = this.rng.pick(WEAPON_MODS);
       this.addItemToInventory(p, createWeaponModItem(mod.id));
-      this.addLog(`Contract Bonus Mod: ${mod.name}!`, 'loot');
+      this.addLog(`Mission Bonus Mod: ${mod.name}!`, 'loot');
     }
     if (c.rewardRep) {
       for (const [f, val] of Object.entries(c.rewardRep)) {
@@ -5380,41 +5835,38 @@ export class Game {
     }
     this.addLog(`MISSION PAYOUT "${c.title}": +${c.rewardEddies}€$!`, 'crit');
     this.emit({ type: 'sound', name: 'levelup' });
+    this.emit({ type: 'autosave' });
     return true;
   }
 
   requestNewContract() {
-    const activeCount = this.contracts.filter((c) => !c.claimed).length;
+    const activeCount = this.contracts.filter((c) => !c.claimed && !c.failed).length;
     if (activeCount >= 6) {
       this.addLog('Complete & claim an active mission before taking more contracts.', 'warn');
       return false;
     }
-    const fresh = generateRepeatableContract(this.rng, this.player.level);
+    const fresh = generateRepeatableContract(this.rng, this.player.level, this.contracts);
     this.contracts.unshift(fresh);
-    this.addLog(`NEW CONTRACT POSTED: "${fresh.title}" (+${fresh.rewardEddies}€$).`, 'system');
+    this.setTrackedMission(fresh.id);
+    if (fresh.location) {
+      this.unlockBuildingFloor(fresh.location.wx, fresh.location.wy, fresh.location.depth);
+      if (this.currentSector) {
+        this.ensureSectorMissionTargets(this.currentSector);
+      }
+    }
+    const meta = MISSION_TYPE_META[fresh.missionType] || MISSION_TYPE_META.kill;
+    this.addLog(`NEW ${meta.label} MISSION: "${fresh.title}" at ${fresh.location.districtName} ${fresh.location.floorCode} (+${fresh.rewardEddies}€$).`, 'system');
     this.emit({ type: 'sound', name: 'scan' });
     return true;
   }
 
   spendStatPoint(statKey) {
     const p = this.player;
-    if (p.statPoints <= 0 || !(statKey in p.stats)) return false;
+    if (p.statPoints <= 0 || !['STR', 'AGI', 'TOU', 'INT'].includes(statKey) || !(statKey in p.stats)) return false;
     p.statPoints--;
     p.stats[statKey]++;
     this.recalcPlayerStats(p, false);
     this.addLog(`Upgraded ${statKey} to ${p.stats[statKey]}!`, 'info');
-    return true;
-  }
-
-  unlockSkill(skillId) {
-    const p = this.player;
-    const sk = SKILLS.find((s) => s.id === skillId);
-    if (!sk || p.skills.includes(skillId) || p.skillPoints < sk.cost) return false;
-    p.skillPoints -= sk.cost;
-    p.skills.push(skillId);
-    this.recalcPlayerStats(p, false);
-    this.addLog(`Unlocked Skill: ${sk.name}!`, 'crit');
-    this.emit({ type: 'sound', name: 'levelup' });
     return true;
   }
 
@@ -5439,6 +5891,7 @@ export class Game {
 
   takeActorTurn(actor) {
     const sec = this.currentSector;
+    if (actor.subdued) return;
 
     // Tick actor statuses
     if (actor.statuses.bleed > 0) {
@@ -5572,6 +6025,7 @@ export class Game {
   }
 
   findTargetForActor(actor) {
+    if (actor.subdued) return null;
     const sec = this.currentSector;
     const candidates = [];
 
@@ -5594,7 +6048,7 @@ export class Game {
 
     // Check other NPCs / drones
     for (const other of sec.enemies) {
-      if (other === actor || other.hp <= 0) continue;
+      if (other === actor || other.hp <= 0 || other.subdued) continue;
       const hostile = actor.isAlly
         ? !other.isAlly && this.isHostileToPlayer(other)
         : other.isAlly || areFactionsHostile(actor.faction, other.faction, this.factions);
@@ -5730,6 +6184,10 @@ export class Game {
     const mode = this.settings?.autoPickup || 'consumables';
     const autoPicked = [];
     for (const entry of floorItems) {
+      if (entry.item.kind === 'mission_item') {
+        this.collectMissionItem(entry);
+        continue;
+      }
       const shouldGrab =
         mode === 'all' ||
         (mode === 'consumables' && entry.item.kind === 'consumable');
@@ -5777,9 +6235,9 @@ export class Game {
     const sdv = (p.statuses.sandevistan || 0) > 0;
     p.rtDashCd = hasThrusters ? (sdv ? 0.28 : 0.56) : (sdv ? 0.36 : 0.82);
 
-    // Thrust-Vector Ankles generate +20 Heat per boosted thruster dash (normal human dodge adds 0 Heat)!
+    // Thrust-Vector Ankles generate +8 Heat per boosted thruster dash (normal human dodge adds 0 Heat)!
     if (hasThrusters) {
-      this.addPlayerHeat(20);
+      this.addPlayerHeat(8);
       this.emit({ type: 'impactBurst', x: p.x, y: p.y, count: 10, color: '#fb923c', speed: 3.4 });
     }
 
@@ -5790,19 +6248,21 @@ export class Game {
 
   getRealtimeWeaponFireDelay(w) {
     const p = this.player;
-    let cd = 0.3;
-    if (w.fireMode === 'burst') cd = 0.36;
-    else if (w.fireMode === 'cone') cd = 0.56;
-    else if (w.fireMode === 'pierce') cd = 0.72;
-    else if (w.fireMode === 'smart') cd = 0.26;
-    else if (w.isPistol) cd = 0.28;
-    else cd = 0.36;
+    let cd = 0.52;
+    if (w.fireMode === 'burst') cd = 0.62;
+    else if (w.fireMode === 'cone') cd = 0.78;
+    else if (w.fireMode === 'pierce') cd = 1.05;
+    else if (w.fireMode === 'smart') cd = 0.42;
+    else if (w.isPistol) cd = 0.46;
+    else cd = 0.56;
 
-    if (this.hasSkill('gun_fu')) cd *= 0.75;
+    // AGI quickness slightly speeds weapon handling; cyberware (Sandevistan / Stim) provides the real burst!
+    const agiMod = statMod(this.getPlayerStat('AGI', p));
+    if (agiMod > 0) cd *= Math.max(0.8, 1 - agiMod * 0.03);
     if ((p.statuses.stim || 0) > 0) cd *= 0.8;
-    if ((p.statuses.sandevistan || 0) > 0 && !(p.statuses.torpor > 0)) cd *= 0.65;
+    if ((p.statuses.sandevistan || 0) > 0 && !(p.statuses.torpor > 0)) cd *= 0.58;
     cd *= this.getPlayerHeatState(p).cdMult;
-    return Math.max(0.11, cd);
+    return Math.max(0.16, cd);
   }
 
   spawnRealtimeBullet({ fromPlayer, attacker, weapon, x, y, angle, speed, range, color, damageMult = 1, smart = false, knockback = 0, radius = 0.28 }) {
@@ -5927,10 +6387,10 @@ export class Game {
     }
 
     if (w.fireMode === 'cone') {
-      // Real-time 5-pellet Shotgun / Acid Breacher blast fan!
-      const pellets = 5;
+      // Real-time 3-pellet Shotgun / Acid Breacher blast fan!
+      const pellets = 3;
       for (let i = 0; i < pellets; i++) {
-        const spread = ((i / (pellets - 1)) - 0.5) * 0.44 + (Math.random() - 0.5) * 0.05;
+        const spread = ((i / (pellets - 1)) - 0.5) * 0.36 + (Math.random() - 0.5) * 0.04;
         this.spawnRealtimeBullet({
           fromPlayer: true,
           attacker: p,
@@ -5941,7 +6401,7 @@ export class Game {
           speed: 25,
           range: (w.range || 5) + 0.8,
           color: beamColor,
-          damageMult: 0.42,
+          damageMult: 0.45,
           smart: false,
           knockback: w.knockback || 2,
           radius: 0.34,
@@ -6017,13 +6477,10 @@ export class Game {
     const hasPistol = this.hasPistolEquipped(p);
     const isPistolSlinger =
       hasPistol &&
-      (mainW.isBreachKick ||
-        p.archetypeId === 'gunslinger' ||
-        this.hasSkill('deadeye') ||
-        this.hasSkill('gun_fu'));
+      (mainW.isBreachKick || p.archetypeId === 'gunslinger');
     const kbSteps = Math.max(
       mainW.knockback || 0,
-      isPistolSlinger ? 3 : hasPistol && !this.hasSkill('blade_mastery') ? 2 : 0
+      isPistolSlinger ? 3 : hasPistol ? 2 : 0
     );
 
     const style = kbSteps >= 2 || mainW.destroyWalls ? 'heavy' : mainW.damageType === 'electric' ? 'electric' : 'slash';
@@ -6076,19 +6533,29 @@ export class Game {
   resolveRealtimeBulletHit(target, weapon, attacker, fromPlayer, guaranteedCrit = false, knockback = 0, angle = 0, shotDist = 3) {
     const p = this.player;
     const hs = fromPlayer ? this.getPlayerHeatState(p) : null;
-    let traitRangedAcc = 0;
+    let traitRangedPV = 0;
+    let traitRangedCrit = 0;
+    let cybPV = 0;
+    let cybCrit = 0;
+    let equipCrit = 0;
     if (fromPlayer) {
       for (const tr of this.getPlayerTraits(p)) {
-        if (tr.effect?.rangedAcc) traitRangedAcc += tr.effect.rangedAcc;
+        if (tr.effect?.rangedPV) traitRangedPV += tr.effect.rangedPV;
+        if (tr.effect?.rangedCrit) traitRangedCrit += tr.effect.rangedCrit;
       }
       for (const cyb of this.getInstalledCyberDefs(p)) {
-        if (cyb.passive?.accBonus) traitRangedAcc += cyb.passive.accBonus;
+        if (cyb.passive?.pvBonus) cybPV += cyb.passive.pvBonus;
+        if (cyb.passive?.rangedPV) cybPV += cyb.passive.rangedPV;
+        if (cyb.passive?.rangedCritBonus) cybCrit += cyb.passive.rangedCritBonus;
+      }
+      for (const eq of Object.values(p.equipment || {})) {
+        if (eq?.critBonus) equipCrit += eq.critBonus;
       }
     }
-    let bonusHit = fromPlayer ? (this.hasSkill('deadeye') ? 2 : 0) + traitRangedAcc - hs.hitPenalty : 0;
-    let bonusPV = fromPlayer ? (this.hasSkill('deadeye') ? 1 : 0) + ((p.statuses.stim || 0) > 0 ? 2 : 0) + (guaranteedCrit ? 6 : 0) + hs.pvBonus : 0;
-    let bonusCrit = fromPlayer ? (this.hasSkill('deadeye') ? 15 : 0) + (this.hasCyber('smart_optics') ? 20 : 0) : 0;
-    const ignoreDV = fromPlayer && (this.hasCyber('smart_optics') || weapon.smartAuto) ? 0.5 : 0;
+    let bonusPV = fromPlayer
+      ? traitRangedPV + cybPV + ((p.statuses.stim || 0) > 0 ? 2 : 0) + ((p.statuses.sandevistan || 0) > 0 ? 3 : 0) + (guaranteedCrit ? 6 : 0) + hs.pvBonus
+      : 0;
+    let bonusCrit = fromPlayer ? traitRangedCrit + cybCrit + equipCrit : 0;
 
     const res = resolveAttack({
       rng: this.rng,
@@ -6096,10 +6563,8 @@ export class Game {
       defender: target,
       weapon,
       isRanged: true,
-      bonusHit,
       bonusPV,
       bonusCritChance: bonusCrit,
-      ignoreDVFraction: ignoreDV,
       guaranteedCrit,
     });
     this.applyCombatResult(attacker, target, weapon, res, '', 0);
@@ -6194,7 +6659,7 @@ export class Game {
           const ex = en.fx ?? en.x + 0.5;
           const ey = en.fy ?? en.y + 0.5;
           if (Math.hypot(ex - b.x, ey - b.y) <= (b.radius || 0.28) + 0.36) {
-            const wMod = b.damageMult < 1 ? { ...b.weapon, damage: '1d5+1' } : b.weapon;
+            const wMod = b.damageMult < 1 ? { ...b.weapon, damage: '1d3+1' } : b.weapon;
             this.resolveRealtimeBulletHit(en, wMod, p, true, false, b.knockback, bAngle, b.traveled);
             hit = true;
             break;
@@ -6206,7 +6671,7 @@ export class Game {
             const nx = npc.fx ?? npc.x + 0.5;
             const ny = npc.fy ?? npc.y + 0.5;
             if (Math.hypot(nx - b.x, ny - b.y) <= (b.radius || 0.28) + 0.36) {
-              const wMod = b.damageMult < 1 ? { ...b.weapon, damage: '1d5+1' } : b.weapon;
+              const wMod = b.damageMult < 1 ? { ...b.weapon, damage: '1d3+1' } : b.weapon;
               this.resolveRealtimeBulletHit(npc, wMod, p, true, false, b.knockback, bAngle, b.traveled);
               hit = true;
               break;
@@ -6235,7 +6700,7 @@ export class Game {
 
     for (const en of sec.enemies.slice()) {
       if (this.gameOver || this.currentSector !== sec) return;
-      if (en.hp <= 0) continue;
+      if (en.hp <= 0 || en.subdued) continue;
       if (!Number.isFinite(en.fx)) en.fx = en.x + 0.5;
       if (!Number.isFinite(en.fy)) en.fy = en.y + 0.5;
       if ((en.statuses?.empStun || 0) > 0) continue;
@@ -6499,7 +6964,7 @@ export class Game {
       if (this.gameOver) return true;
     }
     if (p.heat > 0) {
-      const coolPerSec = this.getPlayerHeatCoolRate(p, true);
+      const coolPerSec = this.getPlayerHeatCoolRate(p);
       p.heat = Math.max(0, p.heat - coolPerSec * dt);
     }
 
@@ -6635,7 +7100,6 @@ export class Game {
         rtAttackCd: e.rtAttackCd ?? 0.5,
         rtTelegraph: 0,
         getAV() { return Math.max(0, this.baseAV - (this.armorShredded || 0)); },
-        getDV() { return this.statuses?.empStun > 0 ? Math.max(2, this.baseDV - 5) : this.baseDV; },
       }));
       const restoredNpcs = (s.npcs || []).map((n) => ({
         ...n,
@@ -6656,6 +7120,13 @@ export class Game {
 
     if (!g.player.statuses) g.player.statuses = {};
     if (!g.player.cooldowns) g.player.cooldowns = {};
+    g.player.stats = {
+      STR: g.player.stats?.STR ?? 14,
+      AGI: g.player.stats?.AGI ?? 14,
+      TOU: g.player.stats?.TOU ?? 14,
+      INT: g.player.stats?.INT ?? 14,
+    };
+    g.player.baseHeatCool = 2;
     g.player.traits = resolveTraitIds(g.player.traits || (g.player.perkId ? [g.player.perkId] : []));
     g.player.cybernetics = normalizeCybernetics(g.player.cybernetics);
     if (!Number.isFinite(g.player.x)) g.player.x = 27;

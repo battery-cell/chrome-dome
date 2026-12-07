@@ -54,7 +54,7 @@ export const NPC_DEFINITIONS = [
     districtName: 'Rust Market Blvd',
     wx: 1, wy: 1, depth: 1,
     specialty: 'Mobility, Blades & Field Surgery',
-    cyberStock: ['mantis_blades', 'gorilla_arms', 'grapple_winch', 'thruster_legs', 'lynx_paws', 'autodoc_rig', 'internal_coolant', 'cyberdeck_pyro'],
+    cyberStock: ['mantis_blades', 'gorilla_arms', 'grapple_winch', 'thruster_legs', 'lynx_paws', 'autodoc_rig', 'internal_coolant', 'cryo_dermal', 'cyberdeck_pyro'],
     openHoursText: '07:00 – 22:00',
     schedule: [
       { start: 7,  end: 13, x: 14, y: 10, activity: 'Operating Ripperdoc Clinic', open: true },
@@ -180,7 +180,7 @@ export const NPC_DEFINITIONS = [
       { start: 3,  end: 11, x: 24, y: 29, activity: 'Prepping broth & napping', open: false },
     ],
     greetings: {
-      open: '"Sit down, sit down! 25 Eddies gets you a steaming bowl of Cryo-Chili Synth-Ramen—patches your meat, flushes cyber-heat, and tops off your RAM!"',
+      open: '"Sit down, sit down! 25 Eddies gets you a steaming bowl of Cryo-Chili Synth-Ramen—patches your meat, recharges your shield, and tops off your RAM!"',
       closed: '"Kitchen\'s cooling down till 11:00, friend. Smell that broth simmering?"',
     },
     rumors: [
@@ -289,7 +289,7 @@ export const NPC_DEFINITIONS = [
     districtName: 'Neon Alley (1,0)',
     wx: 1, wy: 0, depth: 1,
     specialty: 'Cyberdecks, Optical Cloaks, Smart-Optics & Drones',
-    cyberStock: ['cyberdeck', 'cyberdeck_pyro', 'cyberdeck_emp', 'cyberdeck_cascade', 'optical_cloak', 'smart_optics', 'kestrel_recon_eye', 'drone_bay', 'internal_coolant'],
+    cyberStock: ['cyberdeck', 'cyberdeck_pyro', 'cyberdeck_emp', 'cyberdeck_cascade', 'optical_cloak', 'smart_optics', 'kestrel_recon_eye', 'drone_bay', 'internal_coolant', 'cryo_dermal'],
     openHoursText: '18:00 – 08:00 (Night Shift)',
     schedule: [
       { start: 18, end: 8,  x: 10, y: 8,  activity: 'Running Net-Clinic in Safe Alcove', open: true },
@@ -352,7 +352,7 @@ export const NPC_DEFINITIONS = [
     districtName: 'Mech Hangar B (3,2)',
     wx: 3, wy: 2, depth: 1,
     specialty: 'Shield Cores, Biomonitors, Plasma Vents & Spider-Rigs',
-    cyberStock: ['reactive_shield', 'subdermal_carapace', 'biomonitor', 'titanium_bones', 'plasma_vent', 'gorilla_arms', 'berserk_spine', 'spider_rig', 'internal_coolant'],
+    cyberStock: ['reactive_shield', 'subdermal_carapace', 'biomonitor', 'titanium_bones', 'plasma_vent', 'gorilla_arms', 'berserk_spine', 'spider_rig', 'internal_coolant', 'cryo_dermal'],
     openHoursText: '10:00 – 02:00',
     schedule: [
       { start: 10, end: 2,  x: 10, y: 8,  activity: 'Welding Heavy Chrome in Hangar Bay', open: true },

@@ -7,6 +7,7 @@ import { renderHUD, renderInspector } from './ui/hud.js';
 import { ModalManager } from './ui/modals.js';
 import { findPath } from './engine/pathfinding.js';
 import { TILES, getTileInfo } from './world/tiles.js';
+import { ABILITY_KEYS } from './data/cybernetics.js';
 
 const SAVE_KEY = 'chrome_sprawl_save_v1';
 const PREFS_KEY = 'chrome_sprawl_prefs_v1';
@@ -27,7 +28,8 @@ class GameController {
     this.modals = new ModalManager(this);
     this.game = null;
 
-    this.targeting = null; // { id, mode, range, aoeRadius, color, label, grenadeUid }
+    this.targeting = null; // { id, mode, range, aoeRadius, color, label, grenadeUid, ability }
+    this.aimPreview = null; // { key, ability, canceled } for hold-to-aim / release-to-cast
     this.autoExploreTimer = null;
     this.hoverTile = null;
     this.keys = new Set();
@@ -220,19 +222,99 @@ class GameController {
   updateTargetBanner() {
     const banner = document.getElementById('target-banner');
     if (!banner) return;
+    if (this.aimPreview && !this.aimPreview.canceled) {
+      const ab = this.aimPreview.ability;
+      const keyLbl = this.aimPreview.key.toUpperCase();
+      banner.classList.remove('hidden');
+      banner.textContent = `AIMING [${keyLbl}] ${ab.name.toUpperCase()} — Release [${keyLbl}] to cast at cursor, Right-Click or [ESC] to cancel`;
+      return;
+    }
     if (!this.targeting) {
       banner.classList.add('hidden');
       this.renderer.targeting = null;
       return;
     }
     banner.classList.remove('hidden');
-    banner.textContent = `TARGETING: ${this.targeting.label} — Click tile or press [F]/[Enter] (nearest foe), [ESC] to cancel`;
+    banner.textContent = `TARGETING: ${this.targeting.label} — Left-Click to cast at cursor, Right-Click or [ESC] to cancel`;
     this.renderer.targeting = this.targeting;
   }
 
   cancelTargeting() {
     this.targeting = null;
+    if (this.aimPreview) {
+      this.aimPreview.canceled = true;
+      this.aimPreview = null;
+    }
+    this.renderer.targeting = null;
     this.updateTargetBanner();
+  }
+
+  getCursorWorldPos() {
+    if (!this.game) return { x: 0, y: 0 };
+    if (this.mouseClientX !== null && this.mouseClientY !== null) {
+      const w = this.renderer.screenToWorld(this.mouseClientX, this.mouseClientY);
+      if (Number.isFinite(w.x) && Number.isFinite(w.y)) return w;
+    }
+    const p = this.game.player;
+    const pfx = Number.isFinite(p.fx) ? p.fx : p.x + 0.5;
+    const pfy = Number.isFinite(p.fy) ? p.fy : p.y + 0.5;
+    return {
+      x: pfx + Math.cos(p.aimAngle || 0) * 3,
+      y: pfy + Math.sin(p.aimAngle || 0) * 3,
+    };
+  }
+
+  syncSmartTargetingPreview() {
+    if (!this.game) return;
+    const aim = this.getCursorWorldPos();
+
+    if (this.aimPreview && !this.aimPreview.canceled) {
+      const ab = this.aimPreview.ability;
+      const smart = this.game.resolveSmartAbilityTarget(ab, aim.x, aim.y);
+      this.renderer.targeting = {
+        id: ab.id,
+        mode: 'ability',
+        abilityId: ab.id,
+        range: ab.range || 6,
+        aoeRadius: ab.aoeRadius || 0,
+        color: ab.color || '#00f5ff',
+        label: ab.name.toUpperCase(),
+        snapTile: { x: smart.x, y: smart.y },
+        lockedActor: smart.lockedActor || null,
+        coneAngle: smart.mode === 'cone' ? smart.angle : null,
+        coneHalfAngle: smart.mode === 'cone' ? smart.coneHalfAngle : null,
+        valid: smart.valid,
+      };
+      return;
+    }
+
+    if (this.targeting) {
+      if (this.targeting.mode === 'ability' && this.targeting.ability) {
+        const ab = this.targeting.ability;
+        const smart = this.game.resolveSmartAbilityTarget(ab, aim.x, aim.y);
+        this.targeting.snapTile = { x: smart.x, y: smart.y };
+        this.targeting.lockedActor = smart.lockedActor || null;
+        this.targeting.coneAngle = smart.mode === 'cone' ? smart.angle : null;
+        this.targeting.coneHalfAngle = smart.mode === 'cone' ? smart.coneHalfAngle : null;
+        this.targeting.valid = smart.valid;
+      } else if (this.targeting.mode === 'grenade') {
+        const p = this.game.player;
+        const pfx = Number.isFinite(p.fx) ? p.fx : p.x + 0.5;
+        const pfy = Number.isFinite(p.fy) ? p.fy : p.y + 0.5;
+        const dx = aim.x - pfx;
+        const dy = aim.y - pfy;
+        const d = Math.hypot(dx, dy) || 1;
+        const r = this.targeting.range || 7;
+        const dist = Math.min(d, r);
+        const sec = this.game.currentSector;
+        this.targeting.snapTile = {
+          x: Math.max(1, Math.min(sec.width - 2, Math.floor(pfx + (dx / d) * dist))),
+          y: Math.max(1, Math.min(sec.height - 2, Math.floor(pfy + (dy / d) * dist))),
+        };
+        this.targeting.valid = true;
+      }
+      this.renderer.targeting = this.targeting;
+    }
   }
 
   stopAutoExplore() {
@@ -302,7 +384,7 @@ class GameController {
     this.refreshUI();
   }
 
-  triggerAbility(abilityId) {
+  triggerAbility(abilityId, instantAtCursor = false) {
     if (!this.game || this.game.gameOver) return;
     this.stopAutoExplore();
     const ab = this.game.getPlayerAbilities().find((a) => a.id === abilityId);
@@ -315,20 +397,26 @@ class GameController {
       return;
     }
 
+    if (instantAtCursor) {
+      const aim = this.getCursorWorldPos();
+      const smart = this.game.resolveSmartAbilityTarget(ab, aim.x, aim.y);
+      this.cancelTargeting();
+      this.game.useAbility(ab.id, smart.x, smart.y);
+      this.refreshUI();
+      return;
+    }
+
     this.targeting = {
       id: ab.id,
       mode: 'ability',
       abilityId: ab.id,
+      ability: ab,
       range: ab.range || 6,
       aoeRadius: ab.aoeRadius || 0,
       color: ab.color || '#00f5ff',
       label: `${ab.name.toUpperCase()}`,
     };
-    const nearest = this.game.getVisibleHostiles()[0];
-    if (nearest && ab.targetMode === 'enemy') {
-      this.hoverTile = { x: nearest.x, y: nearest.y };
-      this.renderer.hoverTile = this.hoverTile;
-    }
+    this.syncSmartTargetingPreview();
     this.refreshUI();
   }
 
@@ -339,9 +427,13 @@ class GameController {
     if (t.mode === 'fire') {
       ok = this.game.fireRangedAt(tx, ty);
     } else if (t.mode === 'ability') {
-      ok = this.game.useAbility(t.abilityId, tx, ty);
+      const useX = t.snapTile ? t.snapTile.x : tx;
+      const useY = t.snapTile ? t.snapTile.y : ty;
+      ok = this.game.useAbility(t.abilityId, useX, useY);
     } else if (t.mode === 'grenade') {
-      ok = this.game.useConsumable(t.grenadeUid, tx, ty);
+      const useX = t.snapTile ? t.snapTile.x : tx;
+      const useY = t.snapTile ? t.snapTile.y : ty;
+      ok = this.game.useConsumable(t.grenadeUid, useX, useY);
     }
     if (ok) this.cancelTargeting();
     this.refreshUI();
@@ -440,6 +532,12 @@ class GameController {
     this.keys.clear();
     this.mouseLeftDown = false;
     this.mouseRightDown = false;
+    if (this.aimPreview) {
+      this.aimPreview.canceled = true;
+      this.aimPreview = null;
+      this.renderer.targeting = null;
+      this.updateTargetBanner();
+    }
   }
 
   getHeldMoveVec() {
@@ -459,7 +557,22 @@ class GameController {
       if (e.button === 2) this.mouseRightDown = false;
     });
     window.addEventListener('keyup', (e) => {
-      this.keys.delete(e.key.toLowerCase());
+      const k = e.key.toLowerCase();
+      this.keys.delete(k);
+
+      // Release-to-Cast for held Cyberware abilities (Q/R/F/T/Z/X/B/Y)!
+      if (this.aimPreview && this.aimPreview.key === k) {
+        const preview = this.aimPreview;
+        this.aimPreview = null;
+        this.renderer.targeting = null;
+        this.updateTargetBanner();
+        if (!preview.canceled && this.game && !this.game.gameOver && !this.modals.isOpen()) {
+          const aim = this.getCursorWorldPos();
+          const smart = this.game.resolveSmartAbilityTarget(preview.ability, aim.x, aim.y);
+          this.game.useAbility(preview.ability.id, smart.x, smart.y);
+          this.refreshUI();
+        }
+      }
     });
 
     window.addEventListener('keydown', (e) => {
@@ -480,7 +593,7 @@ class GameController {
       if (e.key === 'Escape') {
         if (this.modals.isOpen() && this.modals.current !== 'charcreate') {
           this.modals.close();
-        } else if (this.targeting) {
+        } else if (this.aimPreview || this.targeting) {
           this.cancelTargeting();
         } else {
           this.stopAutoExplore();
@@ -493,17 +606,21 @@ class GameController {
       // Modal hotkeys
       const k = e.key.toLowerCase();
       if (this.modals.isOpen()) {
-        if (this.modals.current === 'elevator' && /^[1-9]$/.test(e.key)) {
-          e.preventDefault();
-          const depth = parseInt(e.key, 10);
-          const floors = this.game.getAvailableElevatorFloors();
-          const f = floors.find((fl) => fl.depth === depth && fl.unlocked && !fl.isCurrent);
-          if (f) {
-            this.modals.close();
-            this.game.startElevatorRide(depth);
-            this.refreshUI();
+        if (this.modals.current === 'elevator') {
+          const btns = Array.from(document.querySelectorAll('[data-elev-depth]:not([disabled])'));
+          if (btns.length > 0 && (k === 'w' || k === 'arrowup' || k === 's' || k === 'arrowdown')) {
+            e.preventDefault();
+            const activeIdx = btns.indexOf(document.activeElement);
+            const delta = k === 'w' || k === 'arrowup' ? -1 : 1;
+            const next = btns[(activeIdx + delta + btns.length) % btns.length];
+            next?.focus();
+            return;
           }
-          return;
+          if ((e.key === 'Enter' || e.key === ' ') && document.activeElement?.dataset?.elevDepth) {
+            e.preventDefault();
+            document.activeElement.click();
+            return;
+          }
         }
         if (k === 'r' && this.modals.current === 'inventory') {
           e.preventDefault();
@@ -541,29 +658,38 @@ class GameController {
         return;
       }
 
-      // Confirm targeting with Enter
+      // Confirm click-targeting with Enter
       if (this.targeting && e.key === 'Enter') {
         e.preventDefault();
-        const tgt = this.hoverTile || this.game.getVisibleHostiles()[0];
+        const tgt = this.targeting.snapTile || this.hoverTile || this.game.getVisibleHostiles()[0];
         if (tgt) this.confirmTarget(tgt.x, tgt.y);
         return;
       }
 
-      // Number keys 1-6 (Top Row) for instant real-time cybernetic abilities
-      if (/^[1-6]$/.test(e.key)) {
-        const idx = parseInt(e.key, 10) - 1;
+      // Ergonomic Left-Hand Cyberware Ability Hotkeys (Q, R, F, T, Z, X, B, Y — ZERO 1-0 keys!)
+      // Tap for instant smart cursor-cast; Hold to preview range/cone/locked enemy & Release to cast!
+      const abKeyIdx = ABILITY_KEYS.findIndex((ak) => ak.toLowerCase() === k);
+      if (abKeyIdx !== -1) {
+        if (e.repeat) return;
         const abs = this.game.getPlayerAbilities();
-        if (abs[idx]) this.triggerAbility(abs[idx].id);
-        return;
-      }
-
-      // Q or F: Instant Directional Melee Slash / Pistol-Slinger Breach Kick toward cursor!
-      if (k === 'q' || k === 'f') {
+        const ab = abs[abKeyIdx];
+        if (!ab) return;
         e.preventDefault();
-        const aim = this.mouseClientX !== null
-          ? this.renderer.screenToWorld(this.mouseClientX, this.mouseClientY)
-          : { x: this.game.player.fx + Math.cos(this.game.player.aimAngle || 0) * 2, y: this.game.player.fy + Math.sin(this.game.player.aimAngle || 0) * 2 };
-        this.game.slashRealtimeAt(aim.x, aim.y);
+        this.stopAutoExplore();
+
+        // Self / instant abilities fire immediately on press!
+        if (ab.targetMode === 'self' || (ab.id === 'chrono_anchor' && this.game.player.chronoAnchor)) {
+          this.cancelTargeting();
+          this.game.useAbility(ab.id);
+          this.refreshUI();
+          return;
+        }
+
+        // Targeted abilities enter hold-to-preview & release-to-cast at smart-snapped cursor target!
+        this.targeting = null;
+        this.aimPreview = { key: k, ability: ab, canceled: false };
+        this.syncSmartTargetingPreview();
+        this.updateTargetBanner();
         return;
       }
 
@@ -583,7 +709,7 @@ class GameController {
         case 'v': this.game.quickHeal(); this.refreshUI(); break;
         case 'e': this.game.interactNearby(); this.refreshUI(); break;
         case 'g': this.game.pickupItems(); this.refreshUI(); break;
-        case 'r': this.game.restHeal(); this.refreshUI(); break;
+        case 'h': this.game.restHeal(); this.refreshUI(); break;
         case 'i': this.clearHeldInput(); this.modals.open('inventory'); break;
         case 'c': this.clearHeldInput(); this.modals.open('cybernetics'); break;
         case 'm': this.clearHeldInput(); this.modals.open('worldmap'); break;
@@ -608,6 +734,9 @@ class GameController {
         this.renderer.hoverTile = tile;
         renderInspector(this.game, tile);
       }
+      if (this.aimPreview || this.targeting) {
+        this.syncSmartTargetingPreview();
+      }
     });
 
     this.canvas.addEventListener('contextmenu', (e) => {
@@ -626,7 +755,7 @@ class GameController {
       if (tile.x < 0 || tile.x >= sec.width || tile.y < 0 || tile.y >= sec.height) return;
 
       if (e.button === 2) {
-        if (this.targeting) {
+        if (this.aimPreview || this.targeting) {
           this.cancelTargeting();
           return;
         }
@@ -637,7 +766,21 @@ class GameController {
 
       if (e.button !== 0) return;
 
+      if (this.aimPreview && !this.aimPreview.canceled) {
+        // Left-clicking while holding an ability key also confirms & fires immediately!
+        const ab = this.aimPreview.ability;
+        this.aimPreview.canceled = true;
+        this.aimPreview = null;
+        this.renderer.targeting = null;
+        this.updateTargetBanner();
+        const smart = this.game.resolveSmartAbilityTarget(ab, world.x, world.y);
+        this.game.useAbility(ab.id, smart.x, smart.y);
+        this.refreshUI();
+        return;
+      }
+
       if (this.targeting) {
+        this.syncSmartTargetingPreview();
         this.confirmTarget(tile.x, tile.y);
         return;
       }
@@ -697,14 +840,17 @@ class GameController {
           if (Number.isFinite(aim.x) && Number.isFinite(aim.y)) {
             this.renderer.aimWorld = aim;
           }
+          if (this.aimPreview || this.targeting) {
+            this.syncSmartTargetingPreview();
+          }
 
           this.game.updateRealtime(dt, {
             moveX,
             moveY,
             aimWorldX: aim.x,
             aimWorldY: aim.y,
-            firing: this.mouseLeftDown && !this.targeting,
-            slashing: this.mouseRightDown && !this.targeting,
+            firing: this.mouseLeftDown && !this.targeting && !this.aimPreview,
+            slashing: this.mouseRightDown && !this.targeting && !this.aimPreview,
           });
 
           // Drain audio/VFX/modal events every frame for instant 60fps feedback!

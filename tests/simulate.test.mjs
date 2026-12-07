@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { Game } from '../src/engine/game.js';
 import { ARCHETYPES, TRAIT_POINT_BUDGET, getTraitBuildSummary, areTraitsConflicting } from '../src/data/classes.js';
-import { CYBERNETICS, CYBERNETIC_LIST, createCyberneticItem } from '../src/data/cybernetics.js';
+import { CYBERNETICS, CYBERNETIC_LIST, ABILITY_KEYS, createCyberneticItem } from '../src/data/cybernetics.js';
 import {
   MELEE_TEMPLATES,
   RANGED_TEMPLATES,
@@ -18,7 +18,7 @@ import { getItemSpriteKey } from '../src/render/itemSprites.js';
 import { computeBodyProfile } from '../src/render/chromeBody.js';
 import { instantiateEnemy } from '../src/world/mapgen.js';
 import { TILES } from '../src/world/tiles.js';
-import { resolvePenetrations } from '../src/engine/combat.js';
+import { resolvePenetrations, resolveAttack } from '../src/engine/combat.js';
 import { RNG } from '../src/engine/rng.js';
 
 let passed = 0;
@@ -101,6 +101,9 @@ test('Cybernetics 1-4: Sandevistan, Mantis Blades, Cyberdeck (Burn/Hijack/Ping),
 
   // Cyberdeck: Swap head to cyberdeck in hub, test Burnout, Hijack, Ping
   g.enterSector(1, 1, 1);
+  g.player.heat = 0;
+  g.player.statuses.overheat = 0;
+  g.player.statuses.torpor = 0;
   g.addItemToInventory(g.player, createCyberneticItem('cyberdeck'));
   assert.equal(g.installCybernetic(g.player.inventory.find((i) => i.cyberId === 'cyberdeck').uid), true);
   g.enterSector(2, 1, 1);
@@ -180,12 +183,12 @@ test('Cybernetics 11-14: Biomonitor Second Heart, Plasma Vent, Chrono-Tether Aut
   assert.equal(g.gameOver, false, 'Biomonitor Second Heart auto-revived player!');
   assert.ok(g.player.hp > 0);
 
-  // Plasma Vent consumes Heat
+  // Plasma Vent consumes up to 50 Heat into a molten plasma cone
   g.addItemToInventory(g.player, createCyberneticItem('plasma_vent'));
   assert.equal(g.installCybernetic(g.player.inventory.find((i) => i.cyberId === 'plasma_vent').uid), true);
   g.player.heat = 60;
   assert.equal(g.useAbility('thermal_purge', g.player.x + 2, g.player.y), true);
-  assert.equal(g.player.heat, 0, 'Thermal Purge vents all Heat');
+  assert.equal(g.player.heat, 8, 'Thermal Purge vents 50 Heat + 2 natural dissipation on turn end (60 -> 8)');
 });
 
 test('Attachable Weapon Mods, Missions/Selling Economy, Faction-Clash XP Fix, Armored Corp HQs & Save/Load', () => {
@@ -203,14 +206,16 @@ test('Attachable Weapon Mods, Missions/Selling Economy, Faction-Clash XP Fix, Ar
   assert.ok(rangedW.pv >= prevPV + 3, 'AP Sabot Core boosts PV');
   assert.equal(g.player.inventory.some((i) => i.uid === modItem.uid), false, 'Mod item consumed on attach');
 
-  // Consumables & Thermal Sink Microchip (replaces old License Credit Wedge!)
+  // Consumables & Neural Upgrade Shard (grants +1 Stat Point, ZERO free heat/cooling boost!)
   const maxHeatBefore = g.player.maxHeat;
   const coolBefore = g.getPlayerHeatCoolRate();
+  const statPtsBefore = g.player.statPoints;
   const wedge = createConsumable('license_wedge');
   g.addItemToInventory(g.player, wedge);
   assert.equal(g.useConsumable(wedge.uid), true);
-  assert.equal(g.player.maxHeat, maxHeatBefore + 10, 'Thermal Sink Microchip adds +10 Max Heat');
-  assert.equal(g.getPlayerHeatCoolRate(), coolBefore + 1, 'Thermal Sink Microchip adds +1 Heat/s cooling');
+  assert.equal(g.player.statPoints, statPtsBefore + 1, 'Neural Upgrade Shard adds +1 Stat Point');
+  assert.equal(g.player.maxHeat, maxHeatBefore, 'No free Max Heat upgrade from consumable');
+  assert.equal(g.getPlayerHeatCoolRate(), coolBefore, 'No free cooling upgrade from consumable');
 
   // Random faction clash does NOT grant player XP or kills!
   g.enterSector(2, 1, 2);
@@ -243,13 +248,13 @@ test('Attachable Weapon Mods, Missions/Selling Economy, Faction-Clash XP Fix, Ar
   g.damageTile(bx, by, 10, true);
   assert.equal(sec.tiles[by * sec.width + bx], TILES.FIRE, 'Fuel barrel detonates into fire');
 
-  // Rest & Patch out-of-combat healing test
+  // Rest & Patch out-of-combat healing test (heals HP & only cools by 6 turns of natural 2/s rate!)
   g.enterSector(1, 1, 1);
   g.player.hp = 10;
   g.player.heat = 50;
   assert.equal(g.restHeal(), true);
   assert.ok(g.player.hp >= Math.round(g.player.maxHp * 0.75), 'Rest heals player up to 75% HP');
-  assert.equal(g.player.heat, 0, 'Rest cools Heat to 0');
+  assert.equal(g.player.heat, 38, 'Rest only dissipates 6 turns * 2H/s = 12 Heat (no instant free cool!)');
 
   // Full Save/Load Serialization Round-Trip
   const saved = g.serialize();
@@ -476,12 +481,12 @@ test('Living Megacity: Seamless Street Gates, Multi-Layer Undercity, Scheduled N
   assert.equal(g.currentWy, 0, 'Seamlessly entered Neon Alley (1,0) via North Street Gate');
   assert.ok(g.currentSector.npcs.some((n) => n.npcId === 'doc_kora'), 'Dr. Kora Lin lives in Neon Alley');
 
-  // Chef Riku synth-ramen restores HP & cools Heat
+  // Chef Riku synth-ramen restores HP/Shield/RAM — does NOT remove cyberware Heat!
   g.player.hp = 12;
   g.player.heat = 55;
   assert.equal(g.buyNoodleMeal(), true);
   assert.equal(g.player.hp, g.player.maxHp);
-  assert.equal(g.player.heat, 0);
+  assert.equal(g.player.heat, 55, 'Synth-Ramen does NOT clear Heat (only Cyberware & 2/s natural dissipation cool Heat)');
 
   // Real-time top-down shooter/slasher simulation check (movement, walk animation, dash, bullet fire)
   g.enterSector(2, 1, 2);
@@ -647,10 +652,9 @@ test('Reworked Buildings: Physical Multi-Layer Buildings, Wait-Inside Elevators 
 });
 
 test('Heat Rework, Torpor Penalties, 25% Overheated Cyberware Head-Explosion & Persistent Gore Splatter', () => {
-  const g = new Game({ archetypeId: 'blade_dancer', seed: 1337, mode: 'roleplay' });
+  const g = new Game({ archetypeId: 'samurai', seed: 1337, mode: 'roleplay' });
   g.enterSector(2, 1, 2); // Combat tower floor
   const baseQn = g.getPlayerQuickness();
-  const baseDv = g.getPlayerDV();
   const baseMs = g.getPlayerMoveSpeed();
 
   // 1. Thermal tiers escalate cleanly: NOMINAL -> WARM -> CRITICAL -> OVERHEAT + TORPOR
@@ -662,7 +666,6 @@ test('Heat Rework, Torpor Penalties, 25% Overheated Cyberware Head-Explosion & P
 
   g.addPlayerHeat(Math.round(g.player.maxHeat * 0.3));
   assert.equal(g.getPlayerHeatState().tier, 'critical');
-  assert.ok(g.getPlayerDV() <= baseDv - 3, 'CRITICAL heat cuts DV by at least 3');
   assert.ok(g.getPlayerMoveSpeed() < baseMs, 'CRITICAL heat slows movement speed');
 
   // Engaging Sandevistan before overheating gets violently crashed on Overheat!
@@ -683,12 +686,13 @@ test('Heat Rework, Torpor Penalties, 25% Overheated Cyberware Head-Explosion & P
   g.onPlayerTurnEnd();
   assert.equal(g.player.ram, 0, 'Torpor halts passive RAM regeneration');
 
-  // Cryo-Coolant Cell safely flushes Heat and clears both Overheat & Torpor
+  // Neural RAM Cell (reworked coolant consumable) restores RAM & does NOT flush Heat or Torpor!
+  const heatBeforeCell = g.player.heat;
   const coolItem = createConsumable('coolant');
   g.addItemToInventory(g.player, coolItem);
   assert.equal(g.useConsumable(coolItem.uid), true);
-  assert.equal(g.player.statuses.overheat, 0, 'Cryo-Coolant clears Overheat');
-  assert.equal(g.player.statuses.torpor, 0, 'Cryo-Coolant clears Torpor');
+  assert.ok(g.player.ram > 0, 'Neural RAM Cell restores RAM');
+  assert.ok(g.player.heat >= heatBeforeCell - 4, 'Consumable does NOT flush Heat (only Cyberware & 2/s natural cooling)');
 
   // 2. Overheated Cyberware Activation: ~25% chance to BLOW YOUR HEAD UP (bypasses Second Heart!)
   let pops = 0;
@@ -790,11 +794,11 @@ test('Per-Use Cyberware Heat (Sandevistan 20/s, Mantis 5/hit, Thrust-Ankles 20/d
   assert.equal(g.player.cybernetics.legs[0], 'thruster_legs', 'Legs holds leg drives');
   assert.equal(g.getCyberSlotsUsed(), 9, '9 total implants wired across the 7 body categories');
 
-  // 2. Thrust-Vector Ankles: +20 Heat per dash (and 0 Heat without them!)
+  // 2. Thrust-Vector Ankles: +8 Heat per dash (and 0 Heat without them!)
   g.enterSector(2, 1, 2);
   g.player.heat = 0;
   assert.equal(g.triggerDash(1, 0), true, 'Thrust-Vector Dash fires cleanly');
-  assert.equal(g.player.heat, 20, 'Thrust-Vector Ankles add exactly +20 Heat per dash');
+  assert.equal(g.player.heat, 8, 'Thrust-Vector Ankles add exactly +8 Heat per dash');
 
   // Remove thruster_legs in hub and verify human dodge-dash adds 0 Heat
   g.enterSector(1, 1, 1);
@@ -815,53 +819,55 @@ test('Per-Use Cyberware Heat (Sandevistan 20/s, Mantis 5/hit, Thrust-Ankles 20/d
   g.performPlayerMelee(dummy, { guaranteedCrit: true, skipOffhands: true, freeAction: true });
   assert.equal(g.player.heat, 5, 'Mantis Blades add exactly +5 Heat per hit');
 
-  // 4. Sandevistan: +20 Heat/second continuous draw in real time!
-  const sdvGame = new Game({ archetypeId: 'samurai', seed: 3030 });
+  // 4. Sandevistan: +20 Heat/second continuous draw in real time (minus fixed 2/s natural cooling = +18 net/s)!
+  const sdvGame = new Game({ archetypeId: 'samurai', traitIds: [], seed: 3030 });
   sdvGame.addItemToInventory(sdvGame.player, createCyberneticItem('sandevistan'));
   assert.equal(sdvGame.installCybernetic(sdvGame.player.inventory.find((x) => x.cyberId === 'sandevistan').uid), true);
   sdvGame.enterSector(2, 1, 2);
   sdvGame.player.heat = 0;
-  sdvGame.player.baseHeatCool = 0; // isolate raw Sandevistan heat/s
   assert.equal(sdvGame.useAbility('sandevistan_surge'), true);
   const heatAfterEngage = sdvGame.player.heat; // +10 engage surge
   // Simulate 1.0 second of real-time (20 frames * 0.05s)
   for (let i = 0; i < 20; i++) sdvGame.updateRealtime(0.05, {});
-  assert.ok(Math.abs((sdvGame.player.heat - heatAfterEngage) - 20) < 0.5, `Sandevistan generates +20 Heat/s in real time (got ${(sdvGame.player.heat - heatAfterEngage).toFixed(2)})`);
+  assert.ok(Math.abs((sdvGame.player.heat - heatAfterEngage) - 18) < 0.6, `Sandevistan (+20/s) minus unupgradable 2/s natural cool = +18 net Heat/s (got ${(sdvGame.player.heat - heatAfterEngage).toFixed(2)})`);
 
-  // 5. Base Heat Dissipation (2/s; halved to 1/s when Overheated), Heat-Sinked Clothes (weak 0-1 AV, high Heat/s dissipation) & Internal Coolant Loop!
-  const baseDissipGame = new Game({ archetypeId: 'samurai', perkId: 'black_ops', seed: 4039 });
-  assert.equal(baseDissipGame.getPlayerHeatCoolRate(), 2, 'Base heat dissipation is 2/s');
+  // 5. Strict Heat Cooling: ALWAYS 2/s natural unupgradable (clothes, level-ups, water, traits give ZERO cooling!), ONLY Cyberware (Internal Coolant +5/s, Cryo-Dermal +4/s) increases cooling!
+  const baseDissipGame = new Game({ archetypeId: 'samurai', traitIds: [], seed: 4039 });
+  assert.equal(baseDissipGame.getPlayerHeatCoolRate(), 2, 'Base heat dissipation is strictly 2/s');
   baseDissipGame.player.statuses.overheat = 5;
-  assert.equal(baseDissipGame.getPlayerHeatCoolRate(), 1, 'Overheat halves base 2/s dissipation down to 1/s');
+  assert.equal(baseDissipGame.getPlayerHeatCoolRate(), 1, 'Overheat halves base 2/s dissipation down to 1/s without Thermal Governor');
 
-  const coolGame = new Game({ archetypeId: 'samurai', seed: 4040 });
-  coolGame.player.equipment.body = null;
-  coolGame.player.equipment.headgear = null;
-  coolGame.player.equipment.cloak = null;
-  coolGame.player.equipment.boots = null;
-  const baseAV = coolGame.getPlayerAV();
-  const baseCool = coolGame.getPlayerHeatCoolRate();
+  const coolGame = new Game({ archetypeId: 'samurai', traitIds: [], seed: 4040 });
+  const maxHeatLvl1 = coolGame.player.maxHeat;
+  coolGame.gainXP(10000); // Level up multiple times!
+  assert.equal(coolGame.getPlayerHeatCoolRate(), 2, 'Leveling up gives ZERO free cooling');
+  assert.equal(coolGame.player.maxHeat, maxHeatLvl1, 'Leveling up gives ZERO free Max Heat');
 
+  // Street clothes give ZERO heat cooling!
   const hoodie = ARMOR_TEMPLATES.find((a) => a.id === 'cryo_mesh_hoodie');
   const cowl = ARMOR_TEMPLATES.find((a) => a.id === 'coolant_cowl');
   const cloak = ARMOR_TEMPLATES.find((a) => a.id === 'vented_cloak');
-  assert.ok(hoodie && cowl && cloak, 'Heat-sinked street clothes exist in ARMOR_TEMPLATES');
-  assert.equal(hoodie.av, 0, 'Cryo-Weave Mesh Hoodie has weak 0 AV');
   coolGame.player.equipment.body = { ...hoodie, uid: 'hs_body', kind: 'armor' };
   coolGame.player.equipment.headgear = { ...cowl, uid: 'hs_head', kind: 'armor' };
   coolGame.player.equipment.cloak = { ...cloak, uid: 'hs_cloak', kind: 'armor' };
   coolGame.recalcPlayerStats(coolGame.player, false);
-  assert.equal(coolGame.getPlayerAV(), baseAV, 'Heat-sinked clothes add 0 AV (weak armor trade-off)');
-  assert.equal(coolGame.getPlayerHeatCoolRate(), baseCool + 4 + 3 + 4, 'Heat-sinked clothes boost Heat/s cooling on scaled curve');
+  assert.equal(coolGame.getPlayerHeatCoolRate(), 2, 'Clothes & gear give ZERO heat cooling — strictly 2/s natural!');
 
-  // Internal Coolant cyberware occupies a Skeletal slot, adds +7/s cooling, +25 Max Heat, and blocks Critical-tier burn!
-  const coolBeforeImplant = coolGame.getPlayerHeatCoolRate();
+  // Standing in water gives ZERO heat cooling!
+  coolGame.currentSector.tiles[coolGame.player.y * coolGame.currentSector.width + coolGame.player.x] = TILES.WATER;
+  assert.equal(coolGame.getPlayerHeatCoolRate(), 2, 'Water gives ZERO extra heat cooling — strictly 2/s natural!');
+
+  // ONLY Cyberware (Internal Coolant +2.5/s, Cryo-Dermal +2/s) upgrades Heat cooling!
   const maxHeatBeforeImplant = coolGame.player.maxHeat;
   coolGame.addItemToInventory(coolGame.player, createCyberneticItem('internal_coolant'));
   assert.equal(coolGame.installCybernetic(coolGame.player.inventory.find((x) => x.cyberId === 'internal_coolant').uid), true);
   assert.equal(coolGame.player.cybernetics.skeletal[0], 'internal_coolant', 'Internal Coolant occupies a Skeletal cyberware slot');
-  assert.equal(coolGame.getPlayerHeatCoolRate(), coolBeforeImplant + 7, 'Internal Coolant adds +7 Heat/s passive cooling');
-  assert.equal(coolGame.player.maxHeat, maxHeatBeforeImplant + 25, 'Internal Coolant adds +25 Max Heat');
+  assert.equal(coolGame.getPlayerHeatCoolRate(), 4.5, 'Internal Coolant adds +2.5 Heat/s passive cooling (2 + 2.5 = 4.5/s)');
+  assert.equal(coolGame.player.maxHeat, maxHeatBeforeImplant + 15, 'Internal Coolant adds +15 Max Heat');
+
+  coolGame.addItemToInventory(coolGame.player, createCyberneticItem('cryo_dermal'));
+  assert.equal(coolGame.installCybernetic(coolGame.player.inventory.find((x) => x.cyberId === 'cryo_dermal').uid), true);
+  assert.equal(coolGame.getPlayerHeatCoolRate(), 6.5, 'Cryo-Dermal adds +2 Heat/s passive cooling (4.5 + 2 = 6.5/s)');
 
   // Verify Internal Coolant blocks Critical-tier burn damage!
   coolGame.enterSector(2, 1, 2);
@@ -899,13 +905,18 @@ test('Qud-Style Point-Buy Traits & Defects (Budget, Conflicts, Thermal Overclock
   assert.equal(areTraitsConflicting('cryo_veins', 'faulty_heatsink'), true, 'Cryo-Vascular Shunt conflicts with Faulty Heatsink');
   assert.equal(areTraitsConflicting('emp_insulated', 'emp_vulnerability'), true, 'Faraday Bone-Lacing conflicts with Unshielded Bus');
 
-  // 2. Faulty Heatsink defect drops cooling to 1/s nominal (0.5/s overheated!) & Thermal Overclock boosts WARM/CRITICAL!
+  // 2. Faulty Thermal Bus defect reduces Max Heat & increases Heat generated by +25% (keeps fixed 2/s natural dissipation!) & Thermal Overclock boosts WARM/CRITICAL!
   const hotGame = new Game({
     archetypeId: 'samurai',
     traitIds: ['thermal_overclock', 'vampiric_nanites', 'faulty_heatsink'],
     seed: 5150,
   });
-  assert.equal(hotGame.getPlayerHeatCoolRate(), 1, 'Faulty Heatsink cuts base cooling from 2/s to 1/s');
+  assert.equal(hotGame.getPlayerHeatCoolRate(), 2, 'Natural cooling remains strictly fixed at 2/s');
+  assert.equal(hotGame.player.maxHeat, 80, 'Faulty Thermal Bus lowers Max Heat by 20');
+  hotGame.player.heat = 0;
+  hotGame.addPlayerHeat(20);
+  assert.equal(hotGame.player.heat, 25, 'Faulty Thermal Bus amplifies Heat generated by +25%');
+
   hotGame.player.heat = Math.round(hotGame.player.maxHeat * 0.55); // WARM
   const warmHs = hotGame.getPlayerHeatState();
   assert.equal(warmHs.tier, 'warm');
@@ -913,11 +924,7 @@ test('Qud-Style Point-Buy Traits & Defects (Budget, Conflicts, Thermal Overclock
   assert.equal(warmHs.pvBonus, 3, 'Thermal Overclock adds +2 PV on top of +1 WARM PV');
   assert.equal(warmHs.moveMult, 1.0, 'Thermal Overclock negates WARM move speed penalty');
 
-  hotGame.player.statuses.overheat = 5;
-  assert.equal(hotGame.getPlayerHeatCoolRate(), 0.5, 'Faulty Heatsink drops to 0.5/s cooling when Overheated');
-  hotGame.player.statuses.overheat = 0;
-
-  // 3. Sanguine Nanophages heals HP and vents 8 Heat on organic enemy kill
+  // 3. Sanguine Nanophages heals HP on organic enemy kill (does NOT vent Heat!)
   hotGame.enterSector(2, 1, 2);
   hotGame.player.hp = 20;
   hotGame.player.heat = 40;
@@ -925,9 +932,9 @@ test('Qud-Style Point-Buy Traits & Defects (Budget, Conflicts, Thermal Overclock
   hotGame.currentSector.enemies.push(scav);
   hotGame.handleEnemyDeath(scav, true);
   assert.ok(hotGame.player.hp > 20, 'Sanguine Nanophages restores HP on organic kill');
-  assert.equal(hotGame.player.heat, 32, 'Sanguine Nanophages vents 8 Heat on organic kill');
+  assert.equal(hotGame.player.heat, 40, 'Sanguine Nanophages does NOT remove Heat');
 
-  // 4. Med-Gel Allergy defect reduces MaxDoc healing and adds +12 Heat; Faraday Bone-Lacing halves Electric damage!
+  // 4. Med-Gel Allergy defect reduces MaxDoc healing and adds +12 Heat; Faraday Bone-Lacing halves Electric damage (plus TOU resistance)!
   const allergyGame = new Game({
     archetypeId: 'samurai',
     traitIds: ['emp_insulated', 'tonic_allergy'],
@@ -942,12 +949,12 @@ test('Qud-Style Point-Buy Traits & Defects (Budget, Conflicts, Thermal Overclock
 
   const hpBeforeShock = allergyGame.player.hp;
   allergyGame.applyDirectDamage(allergyGame.player, 20, 'electric', 'Arc Test', false);
-  assert.equal(hpBeforeShock - allergyGame.player.hp, 10, 'Faraday Bone-Lacing cuts Electric damage in half');
+  assert.ok(hpBeforeShock - allergyGame.player.hp <= 10, 'Faraday Bone-Lacing + TOU resistance heavily mitigates Electric damage');
 
   // 5. Save/Load preserves Qud traits array cleanly
   const restored = Game.deserialize(hotGame.serialize());
   assert.deepEqual(restored.player.traits, ['thermal_overclock', 'vampiric_nanites', 'faulty_heatsink']);
-  assert.equal(restored.getPlayerHeatCoolRate(), 1);
+  assert.equal(restored.getPlayerHeatCoolRate(), 2);
 });
 
 test('Faction Provocation, Neutral Megabuilding Floor Access, Organic City Map, Randomized Faction NPCs, Ripperdoc Lockdown & 10 New Cyberware Variants', () => {
@@ -1064,6 +1071,188 @@ test('Faction Provocation, Neutral Megabuilding Floor Access, Organic City Map, 
   assert.ok(varGame.player.statuses.berserk >= 5);
   assert.equal(varGame.useAbility('ballistic_lock'), true, 'Ballistic Lock activates');
   assert.ok(varGame.player.statuses.ballisticLock >= 3);
+});
+
+test('Zero Dodge Chance, No Skill Tree, 4 Core Stats (STR/AGI/TOU/INT Only) & Gun-vs-Cyberware Rebalance', () => {
+  const g = new Game({ archetypeId: 'samurai', traitIds: [], seed: 1212 });
+  const p = g.player;
+
+  // 1. Strictly 4 Core Stats (STR, AGI, TOU, INT) — NO WIL, NO EGO, NO Skills!
+  assert.deepEqual(Object.keys(p.stats).sort(), ['AGI', 'INT', 'STR', 'TOU'], 'Only STR, AGI, TOU, INT exist');
+  assert.equal('WIL' in p.stats, false, 'WIL removed');
+  assert.equal('EGO' in p.stats, false, 'EGO removed');
+  assert.equal(p.skills, undefined, 'Skills array removed');
+  assert.equal(p.skillPoints, undefined, 'Skill points removed');
+  assert.equal(typeof g.getPlayerDV, 'undefined', 'Dodge Value (DV) removed');
+
+  // 2. AGI scales Speed (Move Speed & Quickness), TOU scales Resistance, STR scales Melee, INT scales Hacks/RAM
+  const msBefore = g.getPlayerMoveSpeed();
+  const qnBefore = g.getPlayerQuickness();
+  const resBefore = g.getPlayerResistance();
+  const ramBefore = p.maxRam;
+  p.statPoints = 8;
+  assert.equal(g.spendStatPoint('AGI'), true);
+  assert.equal(g.spendStatPoint('AGI'), true);
+  assert.ok(g.getPlayerMoveSpeed() > msBefore, 'AGI increases Move Speed');
+  assert.ok(g.getPlayerQuickness() > qnBefore, 'AGI increases Quickness');
+  assert.equal(g.spendStatPoint('TOU'), true);
+  assert.equal(g.spendStatPoint('TOU'), true);
+  assert.ok(g.getPlayerResistance() > resBefore, 'TOU increases Damage Resistance %');
+  assert.equal(g.spendStatPoint('INT'), true);
+  assert.equal(g.spendStatPoint('INT'), true);
+  assert.ok(p.maxRam > ramBefore, 'INT increases Max RAM');
+  assert.equal(g.spendStatPoint('WIL'), false, 'Cannot spend stat points on removed WIL');
+  assert.equal(g.spendStatPoint('EGO'), false, 'Cannot spend stat points on removed EGO');
+
+  // 3. Zero Dodge Chance: 200 attacks NEVER miss via dodge!
+  const rng = new RNG(999);
+  const attacker = { stats: { STR: 14, AGI: 10, TOU: 14, INT: 14 }, statuses: {} };
+  const defender = { baseAV: 2, stats: { STR: 14, AGI: 30, TOU: 14, INT: 14 }, statuses: {} };
+  const gun = RANGED_TEMPLATES.find((r) => r.id === 'street_pistol');
+  for (let i = 0; i < 200; i++) {
+    const res = resolveAttack({ rng, attacker, defender, weapon: gun, isRanged: true });
+    assert.equal(res.hit, true, 'Attacks NEVER miss via dodge chance');
+  }
+
+  // 4. Guns rebalanced so Cyberware is clearly superior in combat
+  const pistol = RANGED_TEMPLATES.find((r) => r.id === 'street_pistol');
+  const railgun = RANGED_TEMPLATES.find((r) => r.id === 'gauss_railgun');
+  const mantis = CYBERNETICS.mantis_blades.passive.naturalWeapon;
+  assert.ok(pistol.pv <= 4, `Starter gun PV rebalanced low (got ${pistol.pv})`);
+  assert.ok(mantis.pv >= pistol.pv + 4, 'Cyberware Mantis Monoblades vastly out-penetrate starter guns');
+  assert.ok(railgun.pv <= 8, `Top gun PV kept moderate (${railgun.pv}) so cyberware & mods matter`);
+  assert.ok(g.getRealtimeWeaponFireDelay(pistol) >= 0.36, 'Standalone gun fire rate rebalanced slower');
+});
+
+test('Structured Missions: Target (Rescue, Steal, Kill, Kidnap), Location & Reward End-to-End', () => {
+  const g = new Game({ archetypeId: 'samurai', traitIds: [], seed: 2088 });
+
+  // 1. Starter board includes ALL 4 mission types with explicit target, location, and reward!
+  const types = new Set(g.contracts.map((c) => c.missionType));
+  assert.equal(types.has('rescue'), true, 'Has Rescue mission');
+  assert.equal(types.has('steal'), true, 'Has Steal mission');
+  assert.equal(types.has('kill'), true, 'Has Kill mission');
+  assert.equal(types.has('kidnap'), true, 'Has Kidnap mission');
+  for (const m of g.contracts) {
+    assert.ok(m.targetName && m.targetName.length > 0, `Mission ${m.id} has explicit target`);
+    assert.ok(m.location && Number.isInteger(m.location.wx) && Number.isInteger(m.location.wy) && m.location.depth >= 2, `Mission ${m.id} has explicit location`);
+    assert.ok(m.rewardEddies > 0 && m.rewardXp > 0, `Mission ${m.id} has explicit reward`);
+  }
+
+  // 2. RESCUE Mission End-to-End: Enter target floor -> captive spawns -> press [E] adjacent -> complete & claim!
+  const rescueM = g.contracts.find((c) => c.missionType === 'rescue');
+  g.enterSector(rescueM.location.wx, rescueM.location.wy, rescueM.location.depth);
+  const captive = g.currentSector.npcs.find((n) => n.missionId === rescueM.id && n.missionRole === 'rescue');
+  assert.ok(captive, 'Captive NPC spawned on Rescue mission floor');
+  g.player.x = captive.x - 1;
+  g.player.y = captive.y;
+  assert.equal(g.interactNearby(), true, 'Interacting [E] adjacent rescues captive');
+  assert.equal(rescueM.completed, true, 'Rescue mission marked completed');
+  const edsBeforeRescue = g.player.eddies;
+  assert.equal(g.claimContract(rescueM.id), true, 'Claimed Rescue mission reward');
+  assert.equal(g.player.eddies, edsBeforeRescue + rescueM.rewardEddies);
+
+  // 3. STEAL Mission End-to-End: Enter target floor -> steal item spawns -> pick up -> complete & claim!
+  const stealM = g.contracts.find((c) => c.missionType === 'steal');
+  g.enterSector(stealM.location.wx, stealM.location.wy, stealM.location.depth);
+  const lootEntry = g.currentSector.items.find((it) => it.item?.missionId === stealM.id);
+  assert.ok(lootEntry, 'Steal target asset spawned on Steal mission floor');
+  g.player.x = lootEntry.x;
+  g.player.y = lootEntry.y;
+  assert.equal(g.pickupItems(), true, 'Picking up mission asset completes Steal mission');
+  assert.equal(stealM.completed, true, 'Steal mission marked completed');
+  assert.equal(g.claimContract(stealM.id), true, 'Claimed Steal mission reward');
+
+  // 4. KILL Mission End-to-End: Enter target floor -> named/boss target tagged -> kill -> complete & claim!
+  const killM = g.contracts.find((c) => c.missionType === 'kill');
+  g.enterSector(killM.location.wx, killM.location.wy, killM.location.depth);
+  const killTarget = g.currentSector.enemies.find((e) => e.hp > 0 && e.missionId === killM.id);
+  assert.ok(killTarget, 'Kill target spawned/tagged on Kill mission floor');
+  g.applyDirectDamage(killTarget, 9999, 'kinetic', 'Player', true);
+  assert.equal(killM.completed, true, 'Killing target completes Kill mission');
+  assert.equal(g.claimContract(killM.id), true, 'Claimed Kill mission reward');
+
+  // 5. KIDNAP Mission End-to-End: Enter target floor -> VIP spawns -> heavy hit subdues instead of killing -> press [E] adjacent to bag alive!
+  const kidnapM = g.contracts.find((c) => c.missionType === 'kidnap');
+  g.enterSector(kidnapM.location.wx, kidnapM.location.wy, kidnapM.location.depth);
+  const vip = g.currentSector.enemies.find((e) => e.hp > 0 && e.missionId === kidnapM.id && e.missionRole === 'kidnap');
+  assert.ok(vip, 'Kidnap VIP spawned on Kidnap mission floor');
+  g.applyDirectDamage(vip, 9999, 'kinetic', 'Player', true); // First lethal blow safely subdues VIP at 1 HP!
+  assert.equal(vip.subdued, true, 'VIP transitions to SUBDUED state alive instead of accidental 1-shot');
+  assert.ok(vip.hp >= 1, 'Subdued VIP remains alive');
+  assert.equal(g.isHostileToPlayer(vip), false, 'Subdued VIP stops fighting');
+  g.player.x = vip.x - 1;
+  g.player.y = vip.y;
+  assert.equal(g.interactNearby(), true, 'Pressing [E] adjacent bags & extracts subdued VIP alive');
+  assert.equal(kidnapM.completed, true, 'Kidnap mission marked completed');
+  assert.equal(g.claimContract(kidnapM.id), true, 'Claimed Kidnap mission reward');
+
+  // 6. Procedural mission generator creates fresh Rescue/Steal/Kill/Kidnap ops cleanly
+  assert.equal(g.requestNewContract(), true, 'Can request new structured mission');
+  const newest = g.contracts[0];
+  assert.ok(['rescue', 'steal', 'kill', 'kidnap'].includes(newest.missionType), 'Generated mission is one of the 4 real types');
+  assert.ok(newest.location && newest.targetName && newest.rewardEddies > 0, 'Generated mission has target, location, and reward');
+});
+
+test('Hotter Cyberdecks, Leaner Cooling Implants, Value-Tiered Cyberware Pricing & Smart Cursor Targeting (Zero 1-0 Keys)', () => {
+  // 1. Cyberdecks generate significantly higher heat
+  assert.ok(CYBERNETICS.cyberdeck.abilities.find((a) => a.id === 'hack_burnout').heatCost >= 36, 'Synapse Burnout heat >= 36');
+  assert.ok(CYBERNETICS.cyberdeck.abilities.find((a) => a.id === 'hack_hijack').heatCost >= 48, 'Daemon Hijack heat >= 48');
+  assert.ok(CYBERNETICS.cyberdeck.abilities.find((a) => a.id === 'hack_ping').heatCost >= 28, 'Sector Ping heat >= 28');
+  assert.ok(CYBERNETICS.cyberdeck_pyro.abilities[0].heatCost >= 40, 'Thermal Overwrite heat >= 40');
+  assert.ok(CYBERNETICS.cyberdeck_emp.abilities[0].heatCost >= 38, 'Optic-Arc heat >= 38');
+  assert.ok(CYBERNETICS.cyberdeck_cascade.abilities[0].heatCost >= 42, 'Cranial Cascade base heat >= 42');
+
+  // 2. Cooling implants remove less heat
+  assert.equal(CYBERNETICS.internal_coolant.passive.heatCool, 2.5, 'Internal Coolant passive cooling tuned to +2.5/s');
+  assert.equal(CYBERNETICS.cryo_dermal.passive.heatCool, 2, 'Cryo-Dermal passive cooling tuned to +2/s');
+
+  // 3. Cyberware priced proportionally to combat impact
+  assert.ok(CYBERNETICS.autodoc_rig.value < CYBERNETICS.mantis_blades.value, 'Utility Auto-Doc cheaper than Mantis Blades');
+  assert.ok(CYBERNETICS.mantis_blades.value < CYBERNETICS.cyberdeck.value, 'Mantis Blades cheaper than multi-hack Cyberdeck');
+  assert.ok(CYBERNETICS.cyberdeck.value < CYBERNETICS.sandevistan.value, 'Cyberdeck cheaper than apex Sandevistan spine');
+  assert.ok(CYBERNETICS.sandevistan.value < CYBERNETICS.chrono_tether.value, 'Sandevistan cheaper than quantum Chrono-Tether');
+
+  // 4. Ability hotkeys use zero 1-0 number keys
+  assert.ok(ABILITY_KEYS.length >= 6, 'At least 6 ergonomic ability hotkeys defined');
+  assert.equal(ABILITY_KEYS.some((k) => /^[0-9]$/.test(k)), false, 'No 1-0 number keys in ability keybindings');
+
+  // 5. Smart real-time cursor target resolver snaps enemies, computes cones & clamps tile leaps!
+  const g = new Game({ archetypeId: 'netrunner', traitIds: [], seed: 3131 });
+  g.enterSector(2, 1, 2);
+  g.currentSector.enemies = [];
+  for (let dx = -4; dx <= 6; dx++) {
+    for (let dy = -3; dy <= 3; dy++) {
+      const tx = g.player.x + dx;
+      const ty = g.player.y + dy;
+      if (tx > 1 && tx < g.currentSector.width - 2 && ty > 1 && ty < g.currentSector.height - 2) {
+        g.currentSector.tiles[ty * g.currentSector.width + tx] = TILES.FLOOR;
+      }
+    }
+  }
+  const foe = instantiateEnemy('scav_punk', g.player.x + 4, g.player.y, 1, g.rng);
+  g.currentSector.enemies.push(foe);
+  g.updateFOV();
+
+  // Enemy ability smart-snaps when cursor is ~1.5 tiles off from the moving enemy!
+  const burnAb = g.getPlayerAbilities().find((a) => a.id === 'hack_burnout');
+  const snapEnemy = g.resolveSmartAbilityTarget(burnAb, foe.fx + 1.1, foe.fy - 0.9);
+  assert.equal(snapEnemy.valid, true);
+  assert.equal(snapEnemy.lockedActor, foe, 'Smart targeting locks onto hostile nearest cursor');
+  assert.equal(snapEnemy.x, foe.x);
+  assert.equal(snapEnemy.y, foe.y);
+
+  // Cone ability resolves live angle from cursor
+  const ventAb = CYBERNETICS.plasma_vent.abilities[0];
+  const coneRes = g.resolveSmartAbilityTarget(ventAb, g.player.fx + 5, g.player.fy);
+  assert.equal(coneRes.mode, 'cone');
+  assert.ok(Math.abs(coneRes.angle) < 0.05, 'Cone ability aims directly toward cursor');
+
+  // Tile jump ability clamps far-away cursor cleanly to max range on a walkable tile!
+  const jumpAb = CYBERNETICS.thruster_legs.abilities[0];
+  const jumpRes = g.resolveSmartAbilityTarget(jumpAb, g.player.fx + 20, g.player.fy);
+  assert.equal(jumpRes.valid, true);
+  assert.ok(Math.abs(jumpRes.x - g.player.x) <= jumpAb.range, 'Tile jump clamps cursor within ability range');
 });
 
 console.log(`\nALL ${passed} SIMULATION TEST SUITES PASSED! ✓`);

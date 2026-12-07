@@ -272,147 +272,286 @@ export function createWorldMap() {
   return grid;
 }
 
+export const MISSION_TYPE_META = {
+  rescue: { id: 'rescue', label: 'RESCUE', color: '#34d399', icon: '✚', verb: 'Rescue & Extract' },
+  steal:  { id: 'steal',  label: 'STEAL',  color: '#fbbf24', icon: '◈', verb: 'Steal Target Asset' },
+  kill:   { id: 'kill',   label: 'KILL',   color: '#ff3b5c', icon: '☠', verb: 'Eliminate Target' },
+  kidnap: { id: 'kidnap', label: 'KIDNAP', color: '#c084fc', icon: '⛓', verb: 'Subdue & Bag Alive' },
+};
+
+function floorCodeForBiome(biomeId, depth) {
+  if (depth <= 1) return 'FL-01';
+  if (biomeId === 'hub' || biomeId === 'sewers') return `B${depth - 1}`;
+  return `FL-0${depth}`;
+}
+
 export function generateContracts(rng, playerLevel = 1) {
   const pool = [
     {
-      id: `c_kill_scavs_${rng.int(100, 999)}`,
-      title: 'Sweep the Neon Slums',
+      id: `m_rescue_holo_${rng.int(100, 999)}`,
+      missionType: 'rescue',
+      title: 'EXFIL: Courier Sora Takahashi',
       giver: 'Fixer Nyx',
-      desc: 'Eliminate 8 hostiles in Neon Slums towers to keep Rust Market supply lines open.',
-      type: 'kill_biome',
-      targetBiome: 'slums',
-      required: 8,
-      progress: 0,
-      rewardEddies: 145,
-      rewardXp: 110,
-      rewardRep: { syndicate: 80, free_runners: 50 },
+      targetName: 'Sora Takahashi (Captive Courier)',
+      desc: 'Infiltrate Holo-Strip (1,2) FL-02, locate captive courier Sora Takahashi, and press [E] adjacent to trigger emergency extraction.',
+      location: { wx: 1, wy: 2, depth: 2, districtName: 'Holo-Strip', biomeId: 'slums', floorCode: 'FL-02' },
+      tier: 1,
+      rewardEddies: 190,
+      rewardXp: 135,
+      rewardRep: { syndicate: 80, free_runners: 60 },
+      tracked: true,
+      spawned: false,
       completed: false,
+      failed: false,
       claimed: false,
     },
     {
-      id: `c_hack_terms_${rng.int(100, 999)}`,
-      title: 'Data-Vault Extraction',
+      id: `m_steal_viper_${rng.int(100, 999)}`,
+      missionType: 'steal',
+      title: 'HEIST: Arasaka Biometric Ledger',
       giver: 'Fixer Nyx',
-      desc: 'Hack 4 Corporate/Data Terminals across any hostile tower floors to siphon encrypted schematics.',
-      type: 'hack_terminal',
-      required: 4,
-      progress: 0,
-      rewardEddies: 185,
-      rewardXp: 140,
-      rewardLicense: true,
-      completed: false,
-      claimed: false,
-    },
-    {
-      id: `c_catacomb_sweep_${rng.int(100, 999)}`,
-      title: 'Purge Acid Data-Catacombs',
-      giver: 'Fixer Nyx',
-      desc: 'Eliminate 8 rogue bots or net-witches in Acid Data-Catacombs towers.',
-      type: 'kill_biome',
-      targetBiome: 'sewers',
-      required: 8,
-      progress: 0,
-      rewardEddies: 240,
-      rewardXp: 190,
+      targetName: 'Arasaka Biometric Ledger',
+      desc: 'Breach Viper Tenements (0,2) FL-02, seize the stolen Arasaka Biometric Ledger from the gang vault, and haul it out.',
+      location: { wx: 0, wy: 2, depth: 2, districtName: 'Viper Tenements', biomeId: 'slums', floorCode: 'FL-02' },
+      tier: 1,
+      rewardEddies: 220,
+      rewardXp: 150,
       rewardMod: true,
+      tracked: false,
+      spawned: false,
       completed: false,
+      failed: false,
       claimed: false,
     },
     {
-      id: `c_slum_boss_${rng.int(100, 999)}`,
-      title: 'Bounty: Krom-Jaw the Ripper King',
+      id: `m_kill_kromjaw_${rng.int(100, 999)}`,
+      missionType: 'kill',
+      title: 'HIT: Krom-Jaw the Ripper King',
       giver: 'Fixer Nyx',
-      desc: 'Hunt down KROM-JAW in Chrome Bazaar Ruins (East of Rust Market, Floor 2) and claim his chrome.',
-      type: 'kill_enemy',
-      targetEnemyId: 'slum_boss',
-      required: 1,
-      progress: 0,
-      rewardEddies: 290,
-      rewardXp: 240,
+      targetName: 'KROM-JAW THE RIPPER KING',
+      targetTemplateId: 'slum_boss',
+      isBossTarget: true,
+      desc: 'Hunt down warlord KROM-JAW in Chrome Bazaar Ruins (2,1) FL-02 and terminate him.',
+      location: { wx: 2, wy: 1, depth: 2, districtName: 'Chrome Bazaar Ruins', biomeId: 'slums', floorCode: 'FL-02' },
+      tier: 2,
+      rewardEddies: 320,
+      rewardXp: 245,
       rewardCybernetic: true,
+      tracked: false,
+      spawned: false,
       completed: false,
+      failed: false,
       claimed: false,
     },
     {
-      id: `c_foundry_boss_${rng.int(100, 999)}`,
-      title: 'HQ Raid: Titan-09 Warden',
+      id: `m_kidnap_crypt_${rng.int(100, 999)}`,
+      missionType: 'kidnap',
+      title: 'SNATCH: Dr. Silas Vane',
       giver: 'Fixer Nyx',
-      desc: 'Breach OmniCorp Logistics HQ (4,2 — Floor 2) and destroy the heavily armored TITAN-09.',
-      type: 'kill_enemy',
-      targetEnemyId: 'foundry_boss',
-      required: 1,
-      progress: 0,
-      rewardEddies: 460,
-      rewardXp: 360,
-      rewardLicense: true,
-      rewardMod: true,
+      targetName: 'Dr. Silas Vane (Net-Architect)',
+      targetTemplateId: 'net_witch',
+      desc: 'Drop into Data-Crypt Alpha (3,1) B1, subdue Dr. Silas Vane (weaken to ≤35% HP or EMP-stun), and press [E] adjacent to bag him ALIVE!',
+      location: { wx: 3, wy: 1, depth: 2, districtName: 'Data-Crypt Alpha', biomeId: 'sewers', floorCode: 'B1' },
+      tier: 2,
+      rewardEddies: 295,
+      rewardXp: 215,
+      rewardCybernetic: true,
+      tracked: false,
+      spawned: false,
       completed: false,
+      failed: false,
       claimed: false,
     },
     {
-      id: `c_apex_${rng.int(100, 999)}`,
+      id: `m_kill_titan09_${rng.int(100, 999)}`,
+      missionType: 'kill',
+      title: 'HQ RAID: Destroy Titan-09 Warden',
+      giver: 'Fixer Nyx',
+      targetName: 'TITAN-09 FOUNDRY WARDEN',
+      targetTemplateId: 'foundry_boss',
+      isBossTarget: true,
+      desc: 'Breach OmniCorp Logistics HQ (4,2) FL-02 and destroy the heavily armored TITAN-09 dreadnought.',
+      location: { wx: 4, wy: 2, depth: 2, districtName: 'OmniCorp Logistics', biomeId: 'foundry', floorCode: 'FL-02' },
+      tier: 3,
+      rewardEddies: 500,
+      rewardXp: 380,
+      rewardMod: true,
+      rewardCybernetic: true,
+      tracked: false,
+      spawned: false,
+      completed: false,
+      failed: false,
+      claimed: false,
+    },
+    {
+      id: `m_kill_apex_${rng.int(100, 999)}`,
+      missionType: 'kill',
       title: 'FINAL RAID: Break the Apex Archon',
       giver: 'Fixer Nyx',
-      desc: 'Infiltrate APEX PENTHOUSE HQ (Far East Spire, Floor 2) with a late-game loadout and terminate the APEX ARCHON.',
-      type: 'kill_enemy',
-      targetEnemyId: 'apex_archon',
-      required: 1,
-      progress: 0,
+      targetName: 'APEX ARCHON // SINGULARITY CORE',
+      targetTemplateId: 'apex_archon',
+      isBossTarget: true,
+      desc: 'Infiltrate APEX PENTHOUSE HQ (6,2) FL-02 with an endgame chrome loadout and terminate the APEX ARCHON.',
+      location: { wx: 6, wy: 2, depth: 2, districtName: 'APEX PENTHOUSE', biomeId: 'spire', floorCode: 'FL-02' },
+      tier: 5,
       rewardEddies: 1200,
       rewardXp: 800,
+      tracked: false,
+      spawned: false,
       completed: false,
+      failed: false,
       claimed: false,
     },
   ];
   return pool;
 }
 
-export function generateRepeatableContract(rng, playerLevel = 1) {
-  const templates = [
-    {
-      title: 'Slums Tower Clear-Out',
-      desc: 'Eliminate 7 hostiles in any Neon Slums tower floor.',
-      type: 'kill_biome',
-      targetBiome: 'slums',
-      required: 7,
-      rewardEddies: 130 + Math.min(60, playerLevel * 10),
-      rewardXp: 95 + playerLevel * 15,
-    },
-    {
-      title: 'Catacomb Signal Sweep',
-      desc: 'Eliminate 7 hostiles in Acid Data-Catacombs towers.',
-      type: 'kill_biome',
-      targetBiome: 'sewers',
-      required: 7,
-      rewardEddies: 195 + Math.min(80, playerLevel * 12),
-      rewardXp: 145 + playerLevel * 18,
-    },
-    {
-      title: 'Corporate Dataterm Heist',
-      desc: 'Breach 3 encrypted Data Terminals in hostile towers.',
-      type: 'hack_terminal',
-      required: 3,
-      rewardEddies: 165 + Math.min(75, playerLevel * 12),
-      rewardXp: 120 + playerLevel * 15,
-    },
-    {
-      title: 'OmniCorp Foundry Strike',
-      desc: 'Eliminate 6 heavily armored hostiles inside OmniCorp Foundry HQ towers.',
-      type: 'kill_biome',
-      targetBiome: 'foundry',
-      required: 6,
-      rewardEddies: 320 + Math.min(120, playerLevel * 15),
-      rewardXp: 240 + playerLevel * 22,
-      rewardMod: true,
-    },
-  ];
-  const tpl = rng.pick(templates);
+const PROCEDURAL_TARGETS = {
+  rescue: [
+    'Mina Cho (Netrunner)',
+    'Kaito Sato (Ripperdoc Apprentice)',
+    'Juno Vance (Data-Courier)',
+    'Dr. Lena Park (Trauma-Med)',
+    'Rico Mendez (Fixer Informant)',
+    'Tessa Krell (Whistleblower)',
+  ],
+  steal: [
+    'Militech Prototype Neural Core',
+    'Encrypted Blackwall Shard',
+    'OmniCorp Biometric Vault-Case',
+    'Stolen Sandevistan Blueprints',
+    'Syndicate Offshore Ledger',
+    'Zero-Day ICE-Breaker Module',
+  ],
+  kill: {
+    slums: [
+      { name: 'Razor-Vex the Butcher', tpl: 'gang_enforcer' },
+      { name: 'Chrome-Fist Brick', tpl: 'scav_breacher' },
+      { name: 'Kuro "Sawblade" Ren', tpl: 'street_ronin' },
+    ],
+    sewers: [
+      { name: 'Hex-Witch Morrigan', tpl: 'net_witch' },
+      { name: 'Sub-Deck Alpha Hound', tpl: 'cyber_hound' },
+      { name: 'Rogue Sentinel MK-IV', tpl: 'auto_turret' },
+    ],
+    foundry: [
+      { name: 'Commander Kaelen', tpl: 'corp_grenadier' },
+      { name: 'Warden Unit-07', tpl: 'plasma_welder' },
+      { name: 'Ghost Blade Akari', tpl: 'syndicate_assassin' },
+    ],
+    spire: [
+      { name: 'Praetorian Captain Vale', tpl: 'chrome_samurai' },
+      { name: 'Aegis Deadshot Zero', tpl: 'spire_sniper' },
+      { name: 'Black-ICE Sovereign', tpl: 'black_ice_daemon' },
+    ],
+  },
+  kidnap: {
+    slums: [
+      { name: 'Syndicate Accountant Wu', tpl: 'scav_gunner' },
+      { name: 'Ripper-Broker Dax', tpl: 'scav_punk' },
+    ],
+    sewers: [
+      { name: 'Rogue Coder Nyx-04', tpl: 'net_witch' },
+      { name: 'Conduit Engineer Moss', tpl: 'scav_gunner' },
+    ],
+    foundry: [
+      { name: 'OmniCorp Exec Julian Vance', tpl: 'corp_enforcer' },
+      { name: 'Chief Munitions Lead Solis', tpl: 'corp_enforcer' },
+    ],
+    spire: [
+      { name: 'Spire Director Sterling', tpl: 'corp_enforcer' },
+      { name: 'VP Cyber-Ops Helena Cross', tpl: 'spire_sniper' },
+    ],
+  },
+};
+
+export function generateRepeatableContract(rng, playerLevel = 1, existingContracts = []) {
+  // Pick a mission type with preference for types not currently active
+  const allTypes = ['rescue', 'steal', 'kill', 'kidnap'];
+  const activeTypes = new Set(existingContracts.filter((c) => !c.claimed && !c.failed).map((c) => c.missionType));
+  const missingTypes = allTypes.filter((t) => !activeTypes.has(t));
+  const missionType = rng.pick(missingTypes.length ? missingTypes : allTypes);
+
+  // Pick a real non-hub district appropriate to player level
+  const maxBiomeTier = playerLevel >= 6 ? 4 : playerLevel >= 4 ? 3 : playerLevel >= 2 ? 2 : 1;
+  const minBiomeTier = playerLevel >= 5 ? 2 : 1;
+  const candidateDistricts = [];
+  for (let wy = 0; wy < WORLD_HEIGHT; wy++) {
+    for (let wx = 0; wx < WORLD_WIDTH; wx++) {
+      const biomeId = LAYOUT_CODES[wy][wx];
+      if (biomeId === 'hub') continue;
+      if (wx === 6 && wy === 2) continue; // reserve Apex Penthouse for final raid
+      const bTier = BIOMES[biomeId].tier;
+      if (bTier >= minBiomeTier && bTier <= maxBiomeTier) {
+        candidateDistricts.push({ wx, wy, biomeId, districtName: DISTRICT_NAMES[wy][wx], tier: bTier });
+      }
+    }
+  }
+  const loc = rng.pick(candidateDistricts.length ? candidateDistricts : [{ wx: 2, wy: 1, biomeId: 'slums', districtName: 'Chrome Bazaar Ruins', tier: 1 }]);
+  const depth = loc.tier >= 2 && rng.chance(0.4) ? 3 : 2;
+  const floorCode = floorCodeForBiome(loc.biomeId, depth);
+  const tier = Math.min(5, loc.tier + (depth - 2));
+
+  let title = '';
+  let targetName = '';
+  let targetTemplateId = null;
+  let desc = '';
+
+  if (missionType === 'rescue') {
+    targetName = rng.pick(PROCEDURAL_TARGETS.rescue);
+    title = `EXFIL: ${targetName.split(' (')[0]}`;
+    desc = `Locate captive ${targetName} in ${loc.districtName} (${loc.wx},${loc.wy}) ${floorCode} and press [E] adjacent to extract them.`;
+  } else if (missionType === 'steal') {
+    targetName = rng.pick(PROCEDURAL_TARGETS.steal);
+    title = `HEIST: ${targetName}`;
+    desc = `Infiltrate ${loc.districtName} (${loc.wx},${loc.wy}) ${floorCode}, seize the ${targetName} from the guarded vault, and get out.`;
+  } else if (missionType === 'kill') {
+    const pool = PROCEDURAL_TARGETS.kill[loc.biomeId] || PROCEDURAL_TARGETS.kill.slums;
+    const pick = rng.pick(pool);
+    targetName = pick.name;
+    targetTemplateId = pick.tpl;
+    title = `HIT: ${targetName}`;
+    desc = `Breach ${loc.districtName} (${loc.wx},${loc.wy}) ${floorCode} and eliminate high-value target ${targetName}.`;
+  } else {
+    const pool = PROCEDURAL_TARGETS.kidnap[loc.biomeId] || PROCEDURAL_TARGETS.kidnap.slums;
+    const pick = rng.pick(pool);
+    targetName = pick.name;
+    targetTemplateId = pick.tpl;
+    title = `SNATCH: ${targetName}`;
+    desc = `Infiltrate ${loc.districtName} (${loc.wx},${loc.wy}) ${floorCode}, subdue ${targetName} (≤35% HP or EMP-stun), and press [E] adjacent to capture them ALIVE!`;
+  }
+
+  const rewardEddies = Math.round((150 + tier * 75 + playerLevel * 14) * (missionType === 'kidnap' ? 1.15 : 1.0));
+  const rewardXp = Math.round(115 + tier * 55 + playerLevel * 18);
+  const rewardMod = tier >= 2 && rng.chance(0.45);
+  const rewardCybernetic = tier >= 3 && rng.chance(0.4);
+
   return {
-    ...tpl,
-    id: `c_rep_${rng.int(1000, 9999)}`,
+    id: `m_${missionType}_${rng.int(1000, 9999)}`,
+    missionType,
+    title,
     giver: 'Fixer Nyx',
-    progress: 0,
+    targetName,
+    targetTemplateId,
+    desc,
+    location: {
+      wx: loc.wx,
+      wy: loc.wy,
+      depth,
+      districtName: loc.districtName,
+      biomeId: loc.biomeId,
+      floorCode,
+    },
+    tier,
+    rewardEddies,
+    rewardXp,
+    rewardMod,
+    rewardCybernetic,
+    rewardRep: { free_runners: 40 + tier * 15 },
+    tracked: false,
+    spawned: false,
     completed: false,
+    failed: false,
     claimed: false,
   };
 }

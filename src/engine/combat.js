@@ -1,14 +1,12 @@
-// Rebalanced Caves of Qud inspired PV / AV / DV combat resolution engine
-
-import { clamp } from './rng.js';
+// Rebalanced PV / AV Multi-Penetration Combat Resolution Engine (Zero Dodge RNG)
 
 export function statMod(statValue) {
   return Math.floor((statValue - 14) / 2);
 }
 
-// Rebalanced Qud penetration die: 1d10 - 3 (range -2..7, explodes on 10 -> adds 1d8-2)
-// This prevents low-PV Tier 1 enemies from randomly triple-penetrating armored players,
-// while rewarding high-PV weapons & armor shredding with reliable 2x-4x penetrations!
+// Exploding penetration die: 1d10 - 3 (range -2..7, explodes on 10 -> adds 1d8-2)
+// Prevents low-PV Tier 1 enemies from randomly triple-penetrating armored players,
+// while rewarding high-PV cyberware, STR melee, & armor shredding with reliable 2x-5x penetrations!
 function rollQudPenDie(rng) {
   let total = 0;
   let roll = rng.int(1, 10);
@@ -23,7 +21,7 @@ function rollQudPenDie(rng) {
 }
 
 /**
- * Rebalanced Qud Penetration Calculation:
+ * Multi-Penetration Calculation:
  * - Roll 3 exploding penetration dice + PV vs target AV.
  * - At least 1 die > AV => 1 penetration.
  * - All 3 dice > AV => bonus penetration and re-roll with PV - 3!
@@ -58,7 +56,9 @@ export function resolvePenetrations(rng, pv, av, guaranteedCrit = false) {
 }
 
 /**
- * Resolves a single melee or ranged attack using Qud's DV -> PV/AV -> multi-penetration damage pipeline.
+ * Resolves a single melee or ranged attack using PV/AV multi-penetration (no dodge chance!).
+ * - STR powers Melee PV & flat Melee Damage
+ * - TOU powers Toughness Resistance (applied on damage) & baseline firewall
  */
 export function resolveAttack({
   rng,
@@ -66,54 +66,41 @@ export function resolveAttack({
   defender,
   weapon,
   isRanged = false,
-  bonusHit = 0,
   bonusPV = 0,
   bonusCritChance = 0,
-  ignoreDVFraction = 0,
   guaranteedCrit = false,
 }) {
-  const agiMod = statMod(attacker.stats?.AGI || 14);
-  const strMod = statMod(attacker.stats?.STR || 14);
-  const rawDV = typeof defender.getDV === 'function' ? defender.getDV() : (defender.baseDV ?? 6);
+  const strStat = typeof attacker.getStat === 'function' ? attacker.getStat('STR') : (attacker.stats?.STR || 14);
+  const agiStat = typeof attacker.getStat === 'function' ? attacker.getStat('AGI') : (attacker.stats?.AGI || 14);
+  const strMod = statMod(strStat);
+  const agiMod = statMod(agiStat);
   const rawAV = typeof defender.getAV === 'function' ? defender.getAV() : (defender.baseAV ?? 2);
-  const effectiveDV = Math.round(rawDV * (1 - clamp(ignoreDVFraction, 0, 1)));
   const effectiveAV = Math.max(0, rawAV);
 
-  const blindPenalty = (attacker.statuses?.blind || 0) > 0 ? 6 : 0;
-  const markedCrit = (defender.statuses?.marked || 0) > 0 ? 35 : 0;
-  const markedPV = (defender.statuses?.marked || 0) > 0 ? 4 : 0;
+  const isBlinded = (attacker.statuses?.blind || 0) > 0;
+  const blindPVPenalty = isBlinded ? 3 : 0;
+  const markedCrit = (defender.statuses?.marked || 0) > 0 ? 40 : 0;
+  const markedPV = (defender.statuses?.marked || 0) > 0 ? 5 : 0;
 
   const d20 = rng.int(1, 20);
-  const critThreshold = Math.max(15, 20 - Math.floor((bonusCritChance + markedCrit) / 5));
+  const totalCritChance = bonusCritChance + markedCrit + (weapon.critBonus || 0);
+  const critThreshold = Math.max(14, 20 - Math.floor(totalCritChance / 5));
   const isCrit = guaranteedCrit || d20 >= critThreshold;
-  const hitRoll = d20 + agiMod + (weapon.accuracy || 0) + bonusHit - blindPenalty;
 
-  if (!isCrit && hitRoll < effectiveDV) {
-    return {
-      hit: false,
-      crit: false,
-      penetrations: 0,
-      damage: 0,
-      damageType: weapon.damageType || 'kinetic',
-      d20,
-      hitRoll,
-      targetDV: effectiveDV,
-    };
-  }
-
-  // Determine PV: melee adds STR mod (or AGI for finesse/monoblades) up to weapon pvCap
+  // Determine PV: melee scales with STR (or AGI for finesse/monoblades) up to weapon pvCap
   let basePV = weapon.pv || 4;
   if (!isRanged) {
     const scaleStat = weapon.finesse ? Math.max(strMod, agiMod) : strMod;
     const cap = weapon.pvCap ?? basePV + 5;
     basePV = Math.min(cap, basePV + Math.max(0, scaleStat));
   }
-  const totalPV = basePV + bonusPV + markedPV;
+  const totalPV = Math.max(0, basePV + bonusPV + markedPV - blindPVPenalty);
 
-  // Neural/ICE attacks bypass physical AV and test against WILL-based firewall
+  // Neural/ICE attacks bypass physical AV and test against light TOU neural resistance
+  const defTou = typeof defender.getStat === 'function' ? defender.getStat('TOU') : (defender.stats?.TOU || 14);
   const defenseAV =
     weapon.damageType === 'neural'
-      ? Math.max(1, Math.floor((defender.stats?.WIL || 14) / 4))
+      ? Math.max(1, Math.floor(defTou / 6))
       : weapon.damageType === 'vibro'
       ? Math.min(effectiveAV, totalPV) // Vibro matches armor!
       : effectiveAV;
@@ -138,11 +125,20 @@ export function resolveAttack({
     totalDamage += rng.rollDice(weapon.damage || '1d6');
   }
 
+  // STR directly empowers melee damage!
+  if (!isRanged && strMod > 0) {
+    totalDamage += strMod * 2;
+  }
+
   if (weapon.bonusDamage) {
     totalDamage += rng.rollDice(weapon.bonusDamage);
   }
 
-  // Armor provides slight damage soak against physical hits so AV feels reliable even on 1x pen
+  if (isBlinded) {
+    totalDamage = Math.max(1, Math.round(totalDamage * 0.7));
+  }
+
+  // Armor provides reliable damage soak against physical hits
   const dmgType = weapon.damageType || 'kinetic';
   if (dmgType !== 'neural' && dmgType !== 'acid') {
     const soak = Math.floor(defenseAV * 0.35);

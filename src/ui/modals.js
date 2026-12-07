@@ -4,8 +4,8 @@ import { CYBERNETICS, CYBERNETIC_SPECS, CYBER_SLOTS, TOTAL_CYBER_SLOTS, normaliz
 import { WEAPON_MODS, RARITIES, getItemGridDims } from '../data/items.js';
 import {
   ARCHETYPES,
+  CORE_STATS,
   PERKS,
-  SKILLS,
   TRAIT_POINT_BUDGET,
   MAX_DEFECTS,
   getTraitById,
@@ -13,7 +13,7 @@ import {
   areTraitsConflicting,
 } from '../data/classes.js';
 import { FACTIONS, getStandingLabel } from '../data/factions.js';
-import { BIOMES, WORLD_WIDTH, WORLD_HEIGHT, getBuildingProfile } from '../data/world.js';
+import { BIOMES, WORLD_WIDTH, WORLD_HEIGHT, MISSION_TYPE_META, getBuildingProfile } from '../data/world.js';
 import { NPC_DEFINITIONS, getNpcById, getNpcScheduleEntry, getGuardProfile } from '../data/npcs.js';
 import { getItemSpriteDataURL } from '../render/itemSprites.js';
 import { getPixelSprite } from '../render/pixelart.js';
@@ -161,7 +161,7 @@ export class ModalManager {
     if (def.passive?.heatCool) return `-${def.passive.heatCool}H/s`;
     if (def.id === 'sandevistan') return '+20H/s';
     if (def.id === 'mantis_blades') return '+5H/hit';
-    if (def.id === 'thruster_legs') return '+20H/dash';
+    if (def.id === 'thruster_legs') return '+8H/dash';
     if (def.id === 'optical_cloak') return '+10H/s';
     if (def.id === 'spider_rig') return '+5H/hit';
     if (def.id === 'smart_optics') return '+4H/shot';
@@ -227,36 +227,35 @@ export class ModalManager {
     const hasSave = this.ctrl.hasSavedGame();
 
     // Compute live preview totals from archetype + all selected Qud traits/defects
-    const previewStats = { ...arch.stats };
-    const statDeltas = { STR: 0, AGI: 0, TOU: 0, INT: 0, WIL: 0, EGO: 0 };
+    const previewStats = { STR: arch.stats.STR, AGI: arch.stats.AGI, TOU: arch.stats.TOU, INT: arch.stats.INT };
+    const statDeltas = { STR: 0, AGI: 0, TOU: 0, INT: 0 };
     let bonusEddies = 0;
     let bonusAmmo = 0;
-    let bonusHeatCool = 0;
     let bonusMaxHeat = 0;
     let bonusAv = 0;
-    let bonusDv = 0;
     let bonusQn = 0;
     let bonusFov = 0;
     for (const tr of build.traits) {
       const eff = tr.effect || {};
       if (eff.stats) {
         for (const [k, v] of Object.entries(eff.stats)) {
-          previewStats[k] = (previewStats[k] || 14) + v;
-          statDeltas[k] = (statDeltas[k] || 0) + v;
+          if (k in previewStats) {
+            previewStats[k] = (previewStats[k] || 14) + v;
+            statDeltas[k] = (statDeltas[k] || 0) + v;
+          }
         }
       }
       if (eff.eddies) bonusEddies += eff.eddies;
       if (eff.ammo) bonusAmmo += eff.ammo;
-      if (eff.heatCool) bonusHeatCool += eff.heatCool;
       if (eff.maxHeat) bonusMaxHeat += eff.maxHeat;
       if (eff.av) bonusAv += eff.av;
-      if (eff.dv) bonusDv += eff.dv;
       if (eff.quickness) bonusQn += eff.quickness;
       if (eff.fovBonus) bonusFov += eff.fovBonus;
     }
-    const baseCool = Math.max(1, 2 + bonusHeatCool);
-    const wilMod = Math.floor((previewStats.WIL - 10) / 2);
-    const previewMaxHeat = Math.max(60, 100 + bonusMaxHeat + Math.max(0, wilMod * 5));
+    const baseCool = 2;
+    const previewMaxHeat = Math.max(60, 100 + bonusMaxHeat);
+    const previewRes = Math.min(45, Math.max(0, (previewStats.TOU - 10) * 2));
+    const agiMod = Math.floor((previewStats.AGI - 14) / 2);
 
     const archList = ARCHETYPES.map((a) => `
       <div class="card selectable ${state.archetypeId === a.id ? 'selected' : ''}" data-pick-arch="${a.id}" style="padding:8px 10px">
@@ -361,26 +360,26 @@ export class ModalManager {
             </div>
 
             <div class="section-label" style="margin-top:8px">Starting Attributes</div>
-            <div class="currency-strip" style="grid-template-columns:repeat(6,1fr);margin-bottom:10px">
-              ${['STR', 'AGI', 'TOU', 'INT', 'WIL', 'EGO']
-                .map((k) => {
+            <div class="currency-strip" style="grid-template-columns:repeat(4,1fr);margin-bottom:10px">
+              ${CORE_STATS
+                .map(({ key: k, role }) => {
                   const v = previewStats[k];
                   const d = statDeltas[k];
                   const dTxt = d > 0 ? `<span style="color:var(--green);font-size:10px">+${d}</span>` : d < 0 ? `<span style="color:var(--rose);font-size:10px">${d}</span>` : '';
-                  return `<div class="cur-box"><div class="c-lbl">${k}</div><div class="c-val">${v}${dTxt}</div></div>`;
+                  return `<div class="cur-box" title="${role}"><div class="c-lbl">${k}</div><div class="c-val">${v}${dTxt}</div><div style="font-size:9px;color:var(--muted)">${role.split(' ')[0]}</div></div>`;
                 })
                 .join('')}
             </div>
 
             <div class="qud-preview-stats">
-              <div><span>BASE COOL</span><strong style="color:${baseCool <= 1 ? 'var(--rose)' : 'var(--sky)'}">-${baseCool}/s</strong></div>
+              <div><span>BASE COOL</span><strong style="color:var(--sky)">-${baseCool}/s</strong></div>
               <div><span>MAX HEAT</span><strong style="color:var(--amber)">${previewMaxHeat}</strong></div>
+              <div><span>RESIST</span><strong style="color:var(--green)">${previewRes}%</strong></div>
               <div><span>EDDIES</span><strong style="color:var(--green)">${Math.max(0, 75 + bonusEddies)}€$</strong></div>
-              <div><span>CELLS</span><strong style="color:var(--cyan)">${Math.max(0, 32 + bonusAmmo)}</strong></div>
-              <div><span>QN</span><strong style="color:var(--purple)">${100 + bonusQn}</strong></div>
+              <div><span>QN</span><strong style="color:var(--purple)">${100 + bonusQn + agiMod * 5}</strong></div>
               <div><span>VISION</span><strong style="color:#e2e8f0">${Math.max(4, 10 + bonusFov)}</strong></div>
             </div>
-            ${bonusAv || bonusDv ? `<div class="small soft" style="margin-top:6px">Trait Armor Modifiers: ${bonusAv ? `<strong style="color:${bonusAv > 0 ? 'var(--green)' : 'var(--rose)'}">${bonusAv > 0 ? '+' : ''}${bonusAv} AV</strong> ` : ''}${bonusDv ? `<strong style="color:${bonusDv > 0 ? 'var(--green)' : 'var(--rose)'}">${bonusDv > 0 ? '+' : ''}${bonusDv} DV</strong>` : ''}</div>` : ''}
+            ${bonusAv ? `<div class="small soft" style="margin-top:6px">Trait Armor Modifier: <strong style="color:${bonusAv > 0 ? 'var(--green)' : 'var(--rose)'}">${bonusAv > 0 ? '+' : ''}${bonusAv} AV</strong></div>` : ''}
 
             <div class="section-label" style="margin-top:10px">Active Traits & Defects</div>
             <div class="qud-pill-list">${activePillsHTML}</div>
@@ -666,8 +665,7 @@ export class ModalManager {
         actions += `<button class="btn" data-drop="${it.uid}">Drop</button>`;
       }
 
-      const extraSock = game.hasSkill('gunsmith_master') ? 1 : 0;
-      const modMax = it.maxMods ? it.maxMods + extraSock : 0;
+      const modMax = it.maxMods || 0;
       const installedModNames = (it.mods || [])
         .map((mid) => WEAPON_MODS.find((m) => m.id === mid)?.name || mid)
         .join(', ');
@@ -1129,7 +1127,7 @@ export class ModalManager {
     const np = candidateDef.passive || {};
     const op = curDef?.passive || {};
     addDelta('AV', np.av, op.av);
-    addDelta('DV', np.dv, op.dv);
+    addDelta('PV', (np.pvBonus || 0) + (np.rangedPV || 0), (op.pvBonus || 0) + (op.rangedPV || 0));
     addDelta('QN', np.quickness, op.quickness);
     addDelta('SHD', np.maxShield, op.maxShield);
     addDelta('RAM', np.maxRam, op.maxRam);
@@ -1137,7 +1135,7 @@ export class ModalManager {
     addDelta('COOL/s', np.heatCool, op.heatCool, 'var(--sky)', 'var(--rose)');
     addDelta('MS', np.moveSpeed, op.moveSpeed);
     addDelta('FOV', np.fovBonus, op.fovBonus);
-    for (const sk of ['STR', 'AGI', 'TOU', 'INT', 'WIL', 'EGO']) {
+    for (const sk of ['STR', 'AGI', 'TOU', 'INT']) {
       addDelta(sk, np.stats?.[sk], op.stats?.[sk]);
     }
     return deltas;
@@ -1277,7 +1275,7 @@ export class ModalManager {
           <div class="doc-dialogue" id="doc-dialogue-line">${docLine}</div>
           <div class="ripper-bio-strip">
             <span class="bio-chip"><span>AV</span><strong>${game.getPlayerAV()}</strong></span>
-            <span class="bio-chip"><span>DV</span><strong>${game.getPlayerDV()}</strong></span>
+            <span class="bio-chip"><span>RES</span><strong style="color:var(--green)">${game.getPlayerResistance()}%</strong></span>
             <span class="bio-chip"><span>QN</span><strong style="color:var(--cyan)">${game.getPlayerQuickness()}</strong></span>
             <span class="bio-chip"><span>SHD</span><strong style="color:var(--sky)">${p.maxShield}</strong></span>
             <span class="bio-chip"><span>RAM</span><strong style="color:var(--green)">${p.maxRam}</strong></span>
@@ -2249,7 +2247,13 @@ export class ModalManager {
             return `<span style="color:${sc.open ? v.color : '#64748b'}">${icon}</span>`;
           })
           .join('');
-        const ringColor = isCurrent ? '#22d3ee' : peaceful ? '#34d399' : (fac?.color || biome.color);
+        const distMissions = game.getActiveMissionsForDistrict ? game.getActiveMissionsForDistrict(d.wx, d.wy) : [];
+        const hasMissionHere = distMissions.length > 0;
+        const firstMissionMeta = hasMissionHere ? (MISSION_TYPE_META[distMissions[0].missionType] || MISSION_TYPE_META.kill) : null;
+        const ringColor = isCurrent ? '#22d3ee' : hasMissionHere ? firstMissionMeta.color : peaceful ? '#34d399' : (fac?.color || biome.color);
+        const missionTip = hasMissionHere
+          ? ` | MISSIONS: ${distMissions.map((m) => `[${(MISSION_TYPE_META[m.missionType]?.label || 'OP')}] ${m.targetName} (${m.location.floorCode})`).join(', ')}`
+          : '';
         const accessTip = peaceful
           ? `NEUTRAL/ALLIED with ${fac?.name || facId} (${rep}) — ALL Megabuilding floors open!`
           : `HOSTILE with ${fac?.name || facId} (${rep}) — Guards enforce lockdown.`;
@@ -2258,14 +2262,14 @@ export class ModalManager {
           <button class="city-node ${isCurrent ? 'current' : ''} ${d.hasBoss && !d.cleared ? 'has-boss' : ''} ${peaceful ? 'peaceful' : 'hostile'}"
             data-travel="${d.wx},${d.wy}"
             style="left:${leftPct.toFixed(2)}%;top:${topPct.toFixed(2)}%;--node-col:${ringColor};--biome-col:${biome.color}"
-            title="${d.name} (${biome.name}) — ${accessTip}">
+            title="${d.name} (${biome.name}) — ${accessTip}${missionTip}">
             <span class="city-node-dot">
-              ${isCurrent ? '★' : d.hasBoss ? (d.cleared ? '✓' : '☠') : d.biomeId === 'hub' ? '◈' : ''}
+              ${isCurrent ? '★' : hasMissionHere ? firstMissionMeta.icon : d.hasBoss ? (d.cleared ? '✓' : '☠') : d.biomeId === 'hub' ? '◈' : ''}
             </span>
             <span class="city-node-label">
               <strong>${d.name}</strong>
               <span class="city-node-meta">
-                <span style="color:${standing.color}">${peaceful ? 'PASS' : 'LOCK'}</span>
+                ${hasMissionHere ? `<span style="color:${firstMissionMeta.color};font-weight:900">${firstMissionMeta.label}</span> ` : ''}<span style="color:${standing.color}">${peaceful ? 'PASS' : 'LOCK'}</span>
                 ${vendorPips ? ` ${vendorPips}` : ''}
               </span>
             </span>
@@ -2566,7 +2570,7 @@ export class ModalManager {
     } else if (npcDef.role === 'bartender') {
       choicesHTML += `
         <button class="btn green" id="dlg-buy-ramen" ${isOpen && game.player.eddies >= 25 ? '' : 'disabled'}>
-          🍜 ${isOpen ? 'Order Cryo-Chili Synth-Ramen (25€$ — Full Heal, Shield, RAM & 0 Heat)' : `Kitchen Closed — Open ${npcDef.openHoursText}`}
+          🍜 ${isOpen ? 'Order Cryo-Chili Synth-Ramen (25€$ — Full Heal, Shield & RAM)' : `Kitchen Closed — Open ${npcDef.openHoursText}`}
         </button>
       `;
     }
@@ -2709,7 +2713,6 @@ export class ModalManager {
     const activeSpeech = this.npcSpeechOverride || defaultSpeech;
 
     const str = game.getPlayerStat('STR');
-    const ego = game.getPlayerStat('EGO');
     const cybCount = game.getInstalledCyberDefs().length;
     const cost = guard.bribeCost || prof.bribeBase || 40;
     const intimReq = guard.intimidateReq || 16;
@@ -2732,7 +2735,7 @@ export class ModalManager {
           €$ Bribe Guard (${cost}€$) — Make Them Step Aside &amp; Disable FL-02 Laser Grids
         </button>
         <button class="btn pink" id="grd-intimidate">
-          ⚡ Threaten / Intimidate Guard (STR ${str} / EGO ${ego} vs ${intimReq}, or 3+ Chrome [${cybCount}])
+          ⚡ Threaten / Intimidate Guard (STR ${str} vs ${intimReq}, or 3+ Chrome [${cybCount}])
         </button>
       `;
     }
@@ -2822,6 +2825,12 @@ export class ModalManager {
 
     const rowsHTML = ordered
       .map((f) => {
+        const missionPills = (f.missions || [])
+          .map((m) => {
+            const mm = MISSION_TYPE_META[m.missionType] || MISSION_TYPE_META.kill;
+            return `<span class="mono small" style="color:${mm.color};font-weight:900;margin-right:6px">${mm.icon} ${mm.label}: ${m.targetName}</span>`;
+          })
+          .join('');
         const statusBadge = f.isCurrent
           ? `<span class="mono small" style="color:var(--cyan);font-weight:800">● CURRENT FLOOR</span>`
           : !f.unlocked
@@ -2842,11 +2851,10 @@ export class ModalManager {
                   data-elev-depth="${f.depth}"
                   ${disabled ? 'disabled' : ''}>
             <div class="elev-floor-left">
-              <kbd>${f.depth}</kbd>
               <span class="elev-floor-code">${f.code}</span>
               <div>
                 <div class="elev-floor-title">${f.shortTitle}</div>
-                <div class="small muted">${!f.unlocked ? f.reason : f.isCurrent ? 'Elevator cab is currently parked on this layer.' : `Ride elevator to ${f.name}`}</div>
+                <div class="small muted">${missionPills || (!f.unlocked ? f.reason : f.isCurrent ? 'Elevator cab is currently parked on this layer.' : `Ride elevator to ${f.name}`)}</div>
               </div>
             </div>
             <div class="elev-floor-right">${statusBadge}</div>
@@ -2862,7 +2870,7 @@ export class ModalManager {
         <div class="space-between">
           <div>
             <div class="mono small" style="color:${building.color};font-weight:800">${building.buildingType}</div>
-            <div class="small soft" style="margin-top:3px">Select a destination layer below (or press keys <kbd>1</kbd>–<kbd>${building.maxDepth}</kbd>). The steel doors will seal while the elevator travels through the shaft.</div>
+            <div class="small soft" style="margin-top:3px">Click a destination layer below (or navigate with <kbd>W</kbd>/<kbd>S</kbd> + <kbd>Enter</kbd>). The steel doors will seal while the elevator travels through the shaft.</div>
           </div>
           <div class="mono" style="text-align:right">
             <div class="small muted">CURRENT</div>
@@ -2893,26 +2901,69 @@ export class ModalManager {
     document.getElementById('elev-cancel')?.addEventListener('click', () => this.close());
   }
 
-  // === 7. FIXER CONTRACTS (Primary Eddie Income!) ===
+  // === 7. FIXER MISSIONS (RESCUE / STEAL / KILL / KIDNAP) ===
   renderContracts() {
     const game = this.ctrl.game;
-    const activeCount = game.contracts.filter((c) => !c.claimed).length;
+    const activeCount = game.contracts.filter((c) => !c.claimed && !c.failed).length;
+    const tracked = game.getTrackedMission ? game.getTrackedMission() : null;
     const html = game.contracts
       .map((c) => {
-        const status = c.claimed ? 'CLAIMED' : c.completed ? 'READY TO CLAIM' : `${c.progress} / ${c.required}`;
-        const col = c.claimed ? 'var(--muted)' : c.completed ? 'var(--green)' : 'var(--amber)';
+        const meta = MISSION_TYPE_META[c.missionType] || MISSION_TYPE_META.kill;
+        const loc = c.location || {};
+        const isTracked = tracked && tracked.id === c.id;
+        const status = c.claimed
+          ? 'CLAIMED'
+          : c.failed
+          ? 'FAILED'
+          : c.completed
+          ? 'READY TO CLAIM'
+          : isTracked
+          ? '★ TRACKED'
+          : 'ACTIVE';
+        const col = c.claimed
+          ? 'var(--muted)'
+          : c.failed
+          ? 'var(--rose)'
+          : c.completed
+          ? 'var(--green)'
+          : meta.color;
+        const rewardParts = [`${c.rewardEddies}€$`, `${c.rewardXp} XP`];
+        if (c.rewardMod) rewardParts.push('Weapon/Armor Mod');
+        if (c.rewardCybernetic) rewardParts.push('Cyberware Implant');
+        if (c.rewardRep) {
+          const repStr = Object.entries(c.rewardRep)
+            .map(([f, v]) => `+${v} ${FACTIONS[f]?.name || f}`)
+            .join(', ');
+          if (repStr) rewardParts.push(repStr);
+        }
+
+        const isHereDistrict = game.currentWx === loc.wx && game.currentWy === loc.wy;
+        const canTravel = !c.claimed && !c.failed && !c.completed && !isHereDistrict && (game.currentSector.safe || !game.hasVisibleHostiles());
+
         return `
           <div class="card" style="border-color:${col}">
-            <div class="space-between" style="margin-bottom:6px">
-              <strong style="color:#fff;font-size:15px">${c.title}</strong>
+            <div class="space-between" style="margin-bottom:6px;gap:8px;flex-wrap:wrap">
+              <div style="display:flex;align-items:center;gap:8px">
+                <span class="mono small" style="background:rgba(15,23,42,0.9);border:1px solid ${meta.color};color:${meta.color};padding:2px 7px;border-radius:4px;font-weight:900">${meta.icon} ${meta.label}</span>
+                <strong style="color:#fff;font-size:15px">${c.title}</strong>
+              </div>
               <span class="mono" style="color:${col};font-weight:800">${status}</span>
             </div>
-            <div class="soft" style="margin-bottom:10px">${c.desc}</div>
-            <div class="space-between">
-              <span class="small" style="color:var(--green);font-weight:600">
-                Payout: ${c.rewardEddies}€$ • ${c.rewardXp} XP${c.rewardLicense ? ' • +10 Max Heat & +1/s Cool!' : ''}${c.rewardMod ? ' • Random Weapon/Armor Mod!' : ''}${c.rewardCybernetic ? ' • Random Chrome Implant!' : ''}
-              </span>
-              ${c.completed && !c.claimed ? `<button class="btn primary" data-claim="${c.id}">Claim Payout</button>` : ''}
+
+            <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:8px;padding:7px 9px;background:rgba(8,13,24,0.75);border:1px solid var(--border);border-radius:6px;font-size:12px">
+              <div><span class="muted" style="display:block;font-size:10px">TARGET (${meta.verb.toUpperCase()})</span><strong style="color:${meta.color}">${c.targetName || c.title}</strong></div>
+              <div><span class="muted" style="display:block;font-size:10px">LOCATION</span><strong style="color:var(--cyan)">${loc.districtName || 'Sprawl'} (${loc.wx ?? 0},${loc.wy ?? 0}) • ${loc.floorCode || 'FL-02'}</strong></div>
+              <div><span class="muted" style="display:block;font-size:10px">REWARD</span><strong style="color:var(--green)">${rewardParts.join(' • ')}</strong></div>
+            </div>
+
+            <div class="soft small" style="margin-bottom:10px">${c.desc}</div>
+            <div class="space-between" style="gap:8px;flex-wrap:wrap">
+              <div class="flex-gap" style="gap:6px">
+                ${!c.claimed && !c.failed && !c.completed ? `<button class="btn sm ${isTracked ? 'green' : ''}" data-track="${c.id}">${isTracked ? '★ Tracked' : 'Track on HUD'}</button>` : ''}
+                ${canTravel ? `<button class="btn sm amber" data-mission-travel="${loc.wx},${loc.wy}">✈ Travel to ${loc.districtName}</button>` : ''}
+                ${!c.claimed && (c.failed || !c.isBossTarget) ? `<button class="btn sm" data-abandon="${c.id}">${c.failed ? 'Clear Failed' : 'Abandon'}</button>` : ''}
+              </div>
+              ${c.completed && !c.claimed && !c.failed ? `<button class="btn primary" data-claim="${c.id}">Claim Payout (+${c.rewardEddies}€$)</button>` : ''}
             </div>
           </div>
         `;
@@ -2920,12 +2971,12 @@ export class ModalManager {
       .join('');
 
     this.shell(
-      `FIXER MISSIONS & BOUNTIES — ${game.player.eddies}€$`,
+      `FIXER MISSIONS (RESCUE • STEAL • KILL • KIDNAP) — ${game.player.eddies}€$`,
       `
       <div class="card" style="padding:10px 14px">
-        <div class="space-between">
-          <div class="small soft">Eddies are earned strictly by <strong>completing Fixer Missions</strong> or <strong>selling/fencing loot &amp; contraband</strong> to street Arms Dealers.</div>
-          <button class="btn amber sm" id="btn-new-contract" ${activeCount >= 6 ? 'disabled' : ''}>+ Request New Bounty</button>
+        <div class="space-between" style="gap:8px;flex-wrap:wrap">
+          <div class="small soft">Every Fixer Op assigns a specific <strong>Target</strong> (Rescue, Steal, Kill, or Kidnap Alive), <strong>Location</strong>, and <strong>Reward</strong>. Mission targets ping on your Radar &amp; City Map!</div>
+          <button class="btn amber sm" id="btn-new-contract" ${activeCount >= 6 ? 'disabled' : ''}>+ Request New Mission</button>
         </div>
       </div>
       ${html}
@@ -2939,6 +2990,33 @@ export class ModalManager {
       }
     });
 
+    this.box.querySelectorAll('[data-track]').forEach((b) =>
+      b.addEventListener('click', () => {
+        game.setTrackedMission(b.dataset.track);
+        this.renderContracts();
+        this.ctrl.refreshUI();
+      })
+    );
+
+    this.box.querySelectorAll('[data-mission-travel]').forEach((b) =>
+      b.addEventListener('click', () => {
+        const [wx, wy] = b.dataset.missionTravel.split(',').map(Number);
+        if (game.travelWorld(wx, wy)) {
+          this.close();
+          this.ctrl.refreshUI();
+        }
+      })
+    );
+
+    this.box.querySelectorAll('[data-abandon]').forEach((b) =>
+      b.addEventListener('click', () => {
+        if (game.abandonMission(b.dataset.abandon)) {
+          this.renderContracts();
+          this.ctrl.refreshUI();
+        }
+      })
+    );
+
     this.box.querySelectorAll('[data-claim]').forEach((b) =>
       b.addEventListener('click', () => {
         game.claimContract(b.dataset.claim);
@@ -2948,25 +3026,32 @@ export class ModalManager {
     );
   }
 
-  // === 8. SKILLS, ATTRIBUTES & FACTIONS ===
+  // === 8. CORE ATTRIBUTES & FACTIONS (NO SKILL TREE / NO EGO OR WIL) ===
   renderSkills() {
     const game = this.ctrl.game;
     const p = game.player;
 
-    const statsHTML = ['STR', 'AGI', 'TOU', 'INT', 'WIL', 'EGO']
-      .map(
-        (k) => `
+    const derivedNotes = {
+      STR: `Melee PV & +${Math.max(0, Math.floor((game.getPlayerStat('STR') - 14) / 2) * 2)} Melee Dmg`,
+      AGI: `Move Speed ${game.getPlayerMoveSpeed()} • Quickness ${game.getPlayerQuickness()}`,
+      TOU: `${game.getPlayerResistance()}% Damage Resistance • Max HP ${p.maxHp}`,
+      INT: `Quickhack Power • Max RAM ${p.maxRam} • Allied Drones`,
+    };
+
+    const statsHTML = CORE_STATS.map(
+      ({ key: k, label, role }) => `
       <div class="item-row">
         <div>
           <strong style="color:var(--cyan);font-size:14px">${k}</strong>
-          <span class="mono" style="font-size:16px;font-weight:800;margin-left:8px">${game.getPlayerStat(k)}</span>
+          <span style="color:#fff;font-weight:700;margin-left:4px">${label}</span>
+          <span class="mono" style="font-size:16px;font-weight:800;margin-left:8px;color:var(--amber)">${game.getPlayerStat(k)}</span>
           <span class="small muted"> (base ${p.stats[k]})</span>
+          <div class="small muted">${role} — <span style="color:var(--text-soft)">${derivedNotes[k]}</span></div>
         </div>
         <button class="btn green" data-upstat="${k}" ${p.statPoints > 0 ? '' : 'disabled'}>+1 Point</button>
       </div>
     `
-      )
-      .join('');
+    ).join('');
 
     const factionsHTML = Object.entries(game.factions)
       .map(([fid, rep]) => {
@@ -2984,20 +3069,6 @@ export class ModalManager {
         `;
       })
       .join('');
-
-    const skillsHTML = SKILLS.map((sk) => {
-      const owned = p.skills.includes(sk.id);
-      return `
-        <div class="card" style="border-color:${owned ? 'var(--green)' : 'var(--border)'}">
-          <div class="space-between" style="margin-bottom:4px">
-            <strong style="color:${owned ? 'var(--green)' : '#fff'};font-size:14.5px">${sk.name}</strong>
-            <span class="small muted">${sk.category}</span>
-          </div>
-          <div class="small soft" style="margin-bottom:10px">${sk.desc}</div>
-          <button class="btn ${owned ? 'green' : 'amber'}" data-upskill="${sk.id}" ${owned || p.skillPoints < sk.cost ? 'disabled' : ''}>${owned ? 'Unlocked' : `Learn (${sk.cost} SP)`}</button>
-        </div>
-      `;
-    }).join('');
 
     const playerTraits = game.getPlayerTraits ? game.getPlayerTraits(p) : [];
     const traitsHTML = playerTraits.length
@@ -3017,12 +3088,13 @@ export class ModalManager {
       : '<div class="small muted">No bio-traits or defects — Baseline Human.</div>';
 
     this.shell(
-      `SKILLS, ATTRIBUTES & FACTIONS — Stat Pts: ${p.statPoints} • Skill Pts: ${p.skillPoints}`,
+      `RUNNER ATTRIBUTES & FACTIONS — Unspent Stat Points: ${p.statPoints}`,
       `
       <div class="two-col">
         <div class="card">
           <div class="section-label">Core Attributes (Points: ${p.statPoints})</div>
           ${statsHTML}
+          <div class="small muted" style="margin-top:8px">Heat Dissipation is strictly <strong>-2/s natural</strong> + installed <strong>Cyberware</strong> (Internal Coolant / Cryo-Radiator / Plasma Vent).</div>
         </div>
         <div class="card">
           <div class="section-label">Sprawl Faction Standings</div>
@@ -3033,23 +3105,12 @@ export class ModalManager {
         <div class="section-label">Genotype Bio-Traits & Defects</div>
         <div style="display:flex;flex-direction:column;gap:6px">${traitsHTML}</div>
       </div>
-      <div>
-        <div class="section-label">Tactical Skill Tree (Skill Points: ${p.skillPoints})</div>
-        <div class="two-col">${skillsHTML}</div>
-      </div>
       `
     );
 
     this.box.querySelectorAll('[data-upstat]').forEach((b) =>
       b.addEventListener('click', () => {
         game.spendStatPoint(b.dataset.upstat);
-        this.renderSkills();
-        this.ctrl.refreshUI();
-      })
-    );
-    this.box.querySelectorAll('[data-upskill]').forEach((b) =>
-      b.addEventListener('click', () => {
-        game.unlockSkill(b.dataset.upskill);
         this.renderSkills();
         this.ctrl.refreshUI();
       })
@@ -3154,15 +3215,15 @@ export class ModalManager {
       `
       <div class="two-col">
         <div class="card">
-          <div class="section-label">Real-Time Combat & Street Controls</div>
+          <div class="section-label">Real-Time Combat &amp; Ergonomic Controls (No 1–0 Keys!)</div>
           <div style="display:flex;flex-direction:column;gap:7px">
-            <div><kbd>WASD</kbd> / <kbd>Arrows</kbd> — Smooth real-time movement across streets & tower floors.</div>
-            <div><strong>Mouse Aim + Left-Click (Hold)</strong> — Fire equipped gun in real time (Click NPCs on Street Floors to talk!).</div>
-            <div><strong>Right-Click</strong> / <kbd>Q</kbd> / <kbd>F</kbd> — Directional Melee Slash or <strong>3-Tile Pistol-Slinger Breach Kick</strong>!</div>
+            <div><kbd>WASD</kbd> / <kbd>Arrows</kbd> — Smooth real-time movement across streets &amp; tower floors.</div>
+            <div><strong>Left-Click (Hold)</strong> — Shoot toward mouse cursor (Click NPCs on Street Floors to talk!).</div>
+            <div><strong>Right-Click</strong> — Directional Melee Slash or <strong>3-Tile Pistol-Slinger Breach Kick</strong> (or cancel aiming).</div>
             <div><kbd>SPACE</kbd> / <kbd>SHIFT</kbd> — <strong>Dodge-Dash</strong> through enemy gunfire with brief invulnerability frames.</div>
-            <div><kbd>1</kbd>–<kbd>6</kbd> — Trigger installed Cybernetic abilities (<strong>Sandevistan</strong> slows enemies & bullets to 25% speed!).</div>
-            <div><kbd>E</kbd> — Ride Tower Breach Lifts, Talk to Vendors/Fixers, Hack Terminals, Open Stashes.</div>
-            <div><kbd>G</kbd> — Grab floor loot • <kbd>V</kbd> — Quick-Heal • <kbd>R</kbd> — Field Patch • <kbd>I</kbd> — 10×7 Storage Case (<kbd>R</kbd> rotates items!).</div>
+            <div><kbd>Q</kbd> <kbd>R</kbd> <kbd>F</kbd> <kbd>T</kbd> <kbd>Z</kbd> <kbd>X</kbd> — <strong>Cyberware Abilities</strong> right around WASD! <strong>Tap</strong> to instant smart-cast at your cursor (auto-snaps to nearby enemies), or <strong>Hold</strong> to preview range/cone/lock &amp; <strong>Release</strong> to cast!</div>
+            <div><kbd>E</kbd> — Ride Lifts, Talk, Rescue Captives, Bag Subdued VIPs, Hack Terminals, Open Stashes.</div>
+            <div><kbd>G</kbd> — Grab loot • <kbd>V</kbd> — Quick-Heal • <kbd>H</kbd> — Field Patch • <kbd>I</kbd> Gear (<kbd>R</kbd> rotates) • <kbd>C</kbd> Chrome • <kbd>P</kbd> Stats • <kbd>M</kbd> Map • <kbd>J</kbd> Missions.</div>
           </div>
         </div>
         <div class="card">
@@ -3235,6 +3296,7 @@ export class ModalManager {
     if (it.kind === 'armor') return (it.slot || 'ARM').slice(0, 3).toUpperCase();
     if (it.kind === 'mod') return 'MOD';
     if (it.kind === 'valuable') return 'VAL';
+    if (it.kind === 'mission_item') return 'OP';
     if (it.kind === 'cybernetic') {
       const def = CYBERNETICS[it.cyberId];
       return def ? def.slot.slice(0, 3).toUpperCase() : 'CYB';
@@ -3272,7 +3334,7 @@ export class ModalManager {
     if (it.kind === 'melee') return `${it.damage} • PV ${it.pv}`;
     if (it.kind === 'ranged') return `${it.damage} • PV ${it.pv} • R${it.range}`;
     if (it.kind === 'armor') {
-      return `AV +${it.av || 0} • DV ${it.dv >= 0 ? `+${it.dv || 0}` : it.dv}${it.heatCoolBonus ? ` • -${it.heatCoolBonus}H/s` : ''}`;
+      return `AV +${it.av || 0}${it.moveSpeed ? ` • +${it.moveSpeed} MS` : ''}${it.hpBonus ? ` • +${it.hpBonus} HP` : ''}${it.shieldBonus ? ` • +${it.shieldBonus} SHD` : ''}`;
     }
     return '';
   }
@@ -3310,7 +3372,7 @@ export class ModalManager {
       return `Ranged (${it.fireMode}) • ${it.damage} • PV ${it.pv} • Rng ${it.range} • ${it.damageType}${it.knockback ? ` • KB ${it.knockback}` : ''}${it.shredAV ? ` • Shred ${it.shredAV} AV` : ''}`;
     }
     if (it.kind === 'armor') {
-      return `Armor (${it.slot}) • AV +${it.av || 0} • DV ${it.dv >= 0 ? `+${it.dv || 0}` : it.dv}${it.heatCoolBonus ? ` • -${it.heatCoolBonus} Heat/s COOL` : ''}${it.maxHeatBonus ? ` • +${it.maxHeatBonus} Max Heat` : ''}${it.hpBonus ? ` • +${it.hpBonus} HP` : ''}${it.shieldBonus ? ` • +${it.shieldBonus} SHD` : ''}${it.ramBonus ? ` • +${it.ramBonus} RAM` : ''}`;
+      return `Armor (${it.slot}) • AV +${it.av || 0}${it.moveSpeed ? ` • +${it.moveSpeed} MS` : ''}${it.hpBonus ? ` • +${it.hpBonus} HP` : ''}${it.shieldBonus ? ` • +${it.shieldBonus} SHD` : ''}${it.ramBonus ? ` • +${it.ramBonus} RAM` : ''}${it.intBonus ? ` • +${it.intBonus} INT` : ''}${it.critBonus ? ` • +${it.critBonus}% Crit` : ''}`;
     }
     if (it.kind === 'mod') {
       return `Attachable Mod (${(it.target || 'gear').toUpperCase()}) — ${it.desc || ''} Drag onto compatible equipped gear in [I]!`;

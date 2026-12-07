@@ -46,7 +46,6 @@ export function instantiateNpc(npcDef, currentHour = 9) {
     hp: npcDef.role === 'ripperdoc' ? 120 : 140,
     maxHp: npcDef.role === 'ripperdoc' ? 120 : 140,
     baseAV: npcDef.role === 'ripperdoc' ? 3 : 4,
-    baseDV: 7,
     energy: 0,
     quickness: 85,
     desc: `${npcDef.title} (${npcDef.openHoursText})`,
@@ -256,7 +255,6 @@ function createEntranceGuard({ x, y, clearedX = null, clearedY = null, wx, wy, b
     hp: 55 + tier * 20,
     maxHp: 55 + tier * 20,
     baseAV: 3 + tier * 2,
-    baseDV: 8,
     energy: 0,
     quickness: 95,
     desc: `${name} — ${title} (${building.guardFaction}) stationed at ${building.buildingName}.`,
@@ -302,7 +300,6 @@ function createFactionAmbientNpc({ x, y, wx, wy, district, building, rng, slotIn
     hp: 40 + tier * 15,
     maxHp: 40 + tier * 15,
     baseAV: 2 + tier,
-    baseDV: 7,
     energy: 0,
     quickness: 90,
     desc: `${name} — ${building.guardFaction} ${roleInfo.title} stationed around ${building.buildingName}.`,
@@ -991,7 +988,6 @@ function buildDistrictStreetFloor({ width, height, tiles, explored, visible, fir
       hp: 120,
       maxHp: 120,
       baseAV: 3,
-      baseDV: 6,
       energy: 0,
       quickness: 85,
       desc: `${dName} — Venerated Street Ripperdoc in ${district.name}. Locks their office during combat.`,
@@ -1439,7 +1435,6 @@ export function instantiateEnemy(templateId, x, y, depth = 1, rng = new RNG(1)) 
     maxShield,
     shieldDelay: 0,
     baseAV: tpl.av,
-    baseDV: tpl.dv,
     armorShredded: 0,
     quickness: tpl.qn || 100,
     energy: rng.int(0, 400),
@@ -1448,17 +1443,13 @@ export function instantiateEnemy(templateId, x, y, depth = 1, rng = new RNG(1)) 
     ai: tpl.ai || 'melee',
     range: tpl.range || 1,
     weapon: { ...tpl.weapon },
-    stats: { STR: 16 + tpl.tier, AGI: 16 + tpl.tier, WIL: 14 + tpl.tier * 2 },
+    stats: { STR: 16 + tpl.tier, AGI: 16 + tpl.tier, TOU: 14 + tpl.tier * 2, INT: 14 + tpl.tier * 2 },
     statuses: {},
     lastKnownTarget: null,
     alerted: false,
     desc: tpl.desc,
     getAV() {
       return Math.max(0, this.baseAV - (this.armorShredded || 0));
-    },
-    getDV() {
-      if (this.statuses.empStun > 0) return Math.max(2, this.baseDV - 5);
-      return this.baseDV;
     },
   };
 }
